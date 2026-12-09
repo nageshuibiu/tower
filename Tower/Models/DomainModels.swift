@@ -273,6 +273,11 @@ struct SubscriptionUsage: Codable, Hashable, Sendable {
             default: break
             }
         }
+        // Online subconverter instances answer `upload=0; download=1; total=1`
+        // whenever the airport's own header did not reach them. A one-byte plan
+        // is never real, and treating it as one shows the plan as used up while
+        // also stopping the quota probe that would find the true numbers.
+        if usage.totalBytes == 1, usage.expiresAt == nil { return nil }
         return matched ? usage : nil
     }
 
@@ -640,6 +645,12 @@ struct ProxyNode: Identifiable, Codable, Hashable {
     /// SNI, which looks fine and never connects.
     var realityPublicKey: String?
     var realityShortID: String?
+    /// Mihomo's `reality-opts.support-x25519mlkem768`. Mihomo strips the
+    /// X25519MLKEM768 key share by default for old REALITY servers; newer Xray
+    /// servers that require it then fail authentication (issue #57). Only
+    /// `true` is meaningful, and it is never inferred: forcing it everywhere
+    /// would break the old servers the default exists for.
+    var realitySupportsX25519MLKEM768: Bool?
     /// SHA-256 fingerprint of the server certificate. This is deliberately
     /// separate from `fingerprint`, which is the browser-style uTLS ClientHello
     /// name (`chrome`, `safari`, ...). Mihomo and Shadowrocket accept both and
@@ -702,6 +713,10 @@ struct ProxyNode: Identifiable, Codable, Hashable {
     var isSubscriptionMetadata: Bool?
     /// User-selected region. Optional for existing snapshots; never changes credentials.
     var countryOverride: String? = nil
+    /// The server name a Clash profile's `hosts:` remapped to `server`.
+    /// Refresh matching keys on it, so a rotated entry address does not drop
+    /// the user's exclusions.
+    var hostsSourceServer: String? = nil
 
     init(
         id: UUID = UUID(),
@@ -759,6 +774,7 @@ struct ProxyNode: Identifiable, Codable, Hashable {
         rawURI: String,
         isSubscriptionMetadata: Bool? = nil,
         vlessEncryption: String? = nil,
+        realitySupportsX25519MLKEM768: Bool? = nil,
         ssh: SSHOptions? = nil,
         trustTunnel: TrustTunnelOptions? = nil
     ) {
@@ -779,7 +795,7 @@ struct ProxyNode: Identifiable, Codable, Hashable {
         self.shadowTLS = shadowTLS
         self.masque = masque
         self.tls = tls
-        self.sni = sni
+        self.sni = Self.normalizedSNI(sni)
         self.hostHeader = hostHeader
         self.path = path
         self.alpn = alpn
@@ -817,6 +833,7 @@ struct ProxyNode: Identifiable, Codable, Hashable {
         self.rawURI = rawURI
         self.isSubscriptionMetadata = isSubscriptionMetadata
         self.vlessEncryption = vlessEncryption
+        self.realitySupportsX25519MLKEM768 = realitySupportsX25519MLKEM768
         self.ssh = ssh
         self.trustTunnel = trustTunnel
     }
@@ -907,6 +924,34 @@ struct ProxyNode: Identifiable, Codable, Hashable {
     /// the same here is what the node was always going to send on the wire.
     /// Clash and Shadowrocket quietly normalise it; Surge rejects the whole
     /// profile with "字段 `ws-path` 的值无效".
+    /// Some share-link generators (ArgoSBX among them) write the REALITY
+    /// target as `sni=http://example.com`. Surge strips the scheme; mihomo
+    /// builds `https://http:%2F%2Fexample.com/...` for XHTTP and never dials,
+    /// and a TLS client would send the scheme in the ClientHello (issue #59).
+    /// Only an http(s) URL is reduced to its host; anything else is kept.
+    static func normalizedSNI(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowered = trimmed.lowercased()
+        guard lowered.hasPrefix("http://") || lowered.hasPrefix("https://"),
+              let host = URLComponents(string: trimmed)?.host, !host.isEmpty else { return value }
+        return host
+    }
+
+    /// The same node with its SNI normalized; for nodes saved before
+    /// `normalizedSNI` existed.
+    var withNormalizedSNI: ProxyNode {
+        var node = self
+        node.sni = Self.normalizedSNI(sni)
+        return node
+    }
+
+    /// Xray VLESS encryption (`mlkem768x25519plus.…`), which only servers
+    /// that also accept X25519MLKEM768 in REALITY can run.
+    var usesVLESSMLKEMEncryption: Bool {
+        kind == .vless && (vlessEncryption?.lowercased().hasPrefix("mlkem768x25519plus.") ?? false)
+    }
+
     var exportablePath: String? {
         guard let path, !path.isEmpty else { return nil }
         return path.hasPrefix("/") ? path : "/" + path
@@ -1348,6 +1393,7 @@ enum ClientTarget: String, CaseIterable, Identifiable, Codable {
     case flClash = "flclash"
     case mihomoParty = "mihomo-party"
     case karing
+    case pharos
 
     var id: String { rawValue }
 
@@ -1373,6 +1419,7 @@ enum ClientTarget: String, CaseIterable, Identifiable, Codable {
         case .singBox: "sing-box MT"
         case .clashMi: "Clash Mi"
         case .karing: "Karing"
+        case .pharos: "Pharos Pro"
         }
     }
 
@@ -1391,6 +1438,7 @@ enum ClientTarget: String, CaseIterable, Identifiable, Codable {
         case .singBox: "sing-box JSON"
         case .clashMi: "Mihomo YAML"
         case .karing: "Clash YAML"
+        case .pharos: "Clash.Meta YAML"
         }
     }
 
@@ -1409,6 +1457,7 @@ enum ClientTarget: String, CaseIterable, Identifiable, Codable {
         case .singBox: "shippingbox.fill"
         case .clashMi: "cat.circle.fill"
         case .karing: "link.circle.fill"
+        case .pharos: "drop.circle.fill"
         }
     }
 
@@ -1434,6 +1483,7 @@ enum ClientTarget: String, CaseIterable, Identifiable, Codable {
         case .singBox: "ClientSingBox"
         case .clashMi: "ClientClashMi"
         case .karing: "ClientKaring"
+        case .pharos: "ClientPharos"
         }
     }
 
@@ -1462,6 +1512,7 @@ enum ClientTarget: String, CaseIterable, Identifiable, Codable {
         case .singBox: "shippingbox.fill"
         case .clashMi: "cat.fill"
         case .karing: "link"
+        case .pharos: "drop.fill"
         }
     }
 
@@ -1480,14 +1531,14 @@ enum ClientTarget: String, CaseIterable, Identifiable, Codable {
         case .singBox: "334854"
         case .clashMi: "224D7A"
         case .karing: "5367F7"
+        case .pharos: "3A7BE8"
         }
     }
 
     /// Whether the client has fields for REALITY's public key and short id.
     ///
-    /// Only Surge's App Store releases do not. Surge iOS 6 TestFlight adds
-    /// REALITY on its `vless` policy alone; that path is enabled per request
-    /// by `SurgeClientCapabilities` and checked by
+    /// Only Surge lacks them in general: Surge iOS 6.0 / Mac 6.12 carry
+    /// REALITY on the `vless` policy alone, checked by
     /// `ConfigurationGenerator.surgeAcceptsVLESS`, never through this flag.
     /// Everything else carries it, Shadowrocket included.
     var expressesReality: Bool {
@@ -1499,9 +1550,9 @@ enum ClientTarget: String, CaseIterable, Identifiable, Codable {
         self == .hiddify || self == .singBox
     }
 
-    /// Stash, Clash, Clash Mi and Karing all consume complete Clash YAML.
+    /// Stash, Clash, Clash Mi, Karing and Pharos Pro all consume complete Clash YAML.
     var usesClashFormat: Bool {
-        [.clash, .clashApple, .clashVerge, .clashMac, .flClash, .mihomoParty, .clashMi, .karing].contains(self)
+        [.clash, .clashApple, .clashVerge, .clashMac, .flClash, .mihomoParty, .clashMi, .karing, .pharos].contains(self)
     }
 
     /// Clients that can reference an airport's node resource from inside a
@@ -1512,7 +1563,8 @@ enum ClientTarget: String, CaseIterable, Identifiable, Codable {
     /// sing-box, so it must not be emitted for sing-box MT or Hiddify.
     var supportsEmbeddedRemoteSubscriptions: Bool {
         switch self {
-        case .clash, .clashApple, .clashVerge, .clashMac, .flClash, .mihomoParty, .clashMi, .karing, .surge, .surgeMac, .loon, .quanx, .egern:
+        // Pharos Pro shows `proxy-providers` as 代理集合 (1.8.7 build 22 onwards).
+        case .clash, .clashApple, .clashVerge, .clashMac, .flClash, .mihomoParty, .clashMi, .karing, .pharos, .surge, .surgeMac, .loon, .quanx, .egern:
             true
         case .shadowrocket, .hiddify, .v2box, .singBox, .anywhere:
             false
@@ -1521,7 +1573,7 @@ enum ClientTarget: String, CaseIterable, Identifiable, Codable {
 
     var fileExtension: String {
         switch self {
-        case .clash, .clashApple, .clashVerge, .clashMac, .flClash, .mihomoParty, .clashMi, .karing, .egern: "yaml"
+        case .clash, .clashApple, .clashVerge, .clashMac, .flClash, .mihomoParty, .clashMi, .karing, .pharos, .egern: "yaml"
         case .hiddify, .singBox: "json"
         case .v2box, .anywhere: "txt"
         default: "conf"
@@ -1531,7 +1583,8 @@ enum ClientTarget: String, CaseIterable, Identifiable, Codable {
     var supportsDirectConfigurationImport: Bool {
         // Quantumult X has no public full-profile install scheme. V2Box
         // publishes only a node-subscription route, not a complete profile
-        // schema with Tower's rules and policy groups.
+        // schema with Tower's rules and policy groups. Pharos Pro gained
+        // `pharos://install-config` in 1.8.8; see `ClientImportURLBuilder`.
         switch self {
         case .quanx, .v2box, .clashMac, .anywhere: false
         default: true
@@ -1584,12 +1637,24 @@ enum ClientTarget: String, CaseIterable, Identifiable, Codable {
             // whole profile on an unknown endpoint type, so it stays off until
             // `singBoxSupportsMASQUE` is flipped for a stable 1.15 release.
             if self == .singBox { return ClientTarget.singBoxSupportsMASQUE }
+            // Pharos Pro listed MASQUE among its new node types in 1.8.8 (19).
             return [.surge, .surgeMac, .clashApple, .clashVerge, .clashMac,
-                    .flClash, .mihomoParty, .clashMi, .shadowrocket].contains(self)
+                    .flClash, .mihomoParty, .clashMi, .pharos, .shadowrocket].contains(self)
         }
         return switch self {
         case .clash, .clashApple, .clashVerge, .clashMac, .flClash, .mihomoParty, .clashMi:
             kind != .unknown
+        case .pharos:
+            // Pharos Pro has no public protocol table. These are the types its
+            // App Store description and TestFlight notes name for imported
+            // Clash.Meta profiles: SS (with simple-obfs), SSR, VMess, VLESS
+            // (Xray), Trojan, HTTP(S), SOCKS5, Hysteria, Hysteria 2, TUIC,
+            // AnyTLS, WireGuard (1.8.0 build 11), and SSH, MASQUE and
+            // TrustTunnel (1.8.8 build 19). Snell is never mentioned, so it is
+            // skipped and counted rather than guessed.
+            [.shadowsocks, .shadowsocksR, .vmess, .vless, .trojan, .hysteria,
+             .hysteria2, .tuic, .wireguard, .anytls, .socks5, .http, .ssh,
+             .masque, .trustTunnel].contains(kind)
         case .karing:
             // Karing documents these protocols for imported Clash profiles.
             // Snell is deliberately omitted: neither its current client guide
@@ -1601,7 +1666,10 @@ enum ClientTarget: String, CaseIterable, Identifiable, Codable {
             // TUIC but no Hysteria 1: Surge writes `tuic-v5` and has never
             // shipped a Hysteria 1 server type.
             // SSH and Trust Tunnel are documented policy types in the manual.
-            [.shadowsocks, .vmess, .trojan, .hysteria2, .tuic, .wireguard, .anytls, .snell, .socks5, .http,
+            // VLESS shipped in Surge iOS 6.0 / Mac 6.12 (2026-11-17/19,
+            // manual.nssurge.com/policies/vless.html); the transports and
+            // security it takes are `ConfigurationGenerator.surgeAcceptsVLESS`.
+            [.shadowsocks, .vmess, .vless, .trojan, .hysteria2, .tuic, .wireguard, .anytls, .snell, .socks5, .http,
              .ssh, .trustTunnel].contains(kind)
         case .shadowrocket:
             kind != .unknown
@@ -1610,12 +1678,13 @@ enum ClientTarget: String, CaseIterable, Identifiable, Codable {
             // skipped and counted rather than written as something else.
             [.shadowsocks, .shadowsocksR, .vmess, .vless, .trojan, .hysteria2, .wireguard, .anytls, .socks5, .http].contains(kind)
         case .quanx:
-            // No Hysteria 2: Quantumult X has no `hysteria2=` server type, and
-            // writing one fails the whole import with "配置文件语法错误". Its
-            // sample.conf documents ss2022, REALITY, vless-flow and AnyTLS but
-            // no Hysteria at all.
-            // TUIC and Hysteria 1 are absent for the same reason.
-            [.shadowsocks, .shadowsocksR, .vmess, .vless, .trojan, .anytls, .socks5, .http].contains(kind)
+            // Hysteria 2 arrived in Quantumult X 1.9.0 (App Store 2026-12-03).
+            // Older builds fail the whole import with "配置文件语法错误" on a
+            // `hysteria2=` line. sample.conf still has no Hysteria, so the
+            // syntax follows the TestFlight notes (t.me/QuanXNews/447, /452);
+            // see `ConfigurationGenerator.quanXNode`.
+            // TUIC and Hysteria 1 have no server type there.
+            [.shadowsocks, .shadowsocksR, .vmess, .vless, .trojan, .hysteria2, .anytls, .socks5, .http].contains(kind)
         case .hiddify:
             // Hiddify's shipped core rejects Snell and removed ShadowsocksR.
             // Skip and count them rather than creating unusable outbounds.
@@ -1779,7 +1848,10 @@ enum ClientPlatform {
     }
 
     var defaultVisibleTargets: Set<ClientTarget> {
-        Set(defaultOrder.filter { self == .mac || ![.surgeMac, .clashVerge, .clashMac, .flClash, .mihomoParty].contains($0) })
+        // Pharos Pro is an iPhone and iPad client; the Mac list leaves it hidden.
+        Set(defaultOrder.filter {
+            self == .mac ? $0 != .pharos : ![.surgeMac, .clashVerge, .clashMac, .flClash, .mihomoParty].contains($0)
+        })
     }
 }
 
@@ -1808,6 +1880,7 @@ enum ClientTargetOrder {
         .egern,
         .clashMi,
         .karing,
+        .pharos,
         .clashVerge,
         .clashMac,
         .flClash,

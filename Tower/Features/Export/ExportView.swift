@@ -220,6 +220,7 @@ struct ExportView: View {
                         contentMode: model.exportContentMode(for: model.selectedTarget),
                         isImporting: isImporting,
                         isDisabled: configuration?.hasExportableProxies != true,
+                        isMenuDisabled: configuration?.hasExportableProxies != true,
                         importAction: {
                             guard let configuration else { return }
                             Task { await importConfiguration(configuration) }
@@ -369,10 +370,7 @@ struct ExportView: View {
             isImporting = true
             defer { isImporting = false }
             do {
-                let url = try await directImportService.prepareNodeSubscriptionURL(
-                    configuration,
-                    surgeVLESSVariant: await model.surgeVLESSVariant(for: configuration)
-                )
+                let url = try await directImportService.prepareNodeSubscriptionURL(configuration)
                 UIPasteboard.general.string = url.absoluteString
                 model.showToast(String(localized: "订阅链接已复制"), symbol: "doc.on.doc.fill")
             } catch {
@@ -398,10 +396,7 @@ struct ExportView: View {
         defer { isImporting = false }
 
         do {
-            let schemeURL = try await directImportService.prepare(
-                configuration,
-                surgeVLESSVariant: await model.surgeVLESSVariant(for: configuration)
-            )
+            let schemeURL = try await directImportService.prepare(configuration)
             let didOpen = await withCheckedContinuation { continuation in
                 UIApplication.shared.open(schemeURL, options: [:]) { opened in
                     continuation.resume(returning: opened)
@@ -1634,6 +1629,7 @@ private struct ImportActionBar: View {
     let contentMode: ExportContentMode
     let isImporting: Bool
     let isDisabled: Bool
+    var isMenuDisabled: Bool? = nil
     let importAction: () -> Void
     let shareAction: () -> Void
     let copyAction: () -> Void
@@ -1693,7 +1689,7 @@ private struct ImportActionBar: View {
                     )
             }
             .buttonStyle(ResponsivePressButtonStyle())
-            .disabled(isDisabled || isImporting)
+            .disabled((isMenuDisabled ?? isDisabled) || isImporting)
             .accessibilityLabel("其他导入方式")
         }
         .padding(.horizontal, TowerTheme.pagePadding)

@@ -323,6 +323,7 @@ final class AppModel {
         let target: ClientTarget
         let mode: ExportContentMode
         let supportedKinds: Set<ProxyKind>?
+        let surgeDialect: SurgeDialect
     }
     @ObservationIgnored private var requestInputs: RequestInputs?
     @ObservationIgnored private var requestCache: [RequestVariant: ConfigurationRequest] = [:]
@@ -3385,9 +3386,12 @@ final class AppModel {
     func configuration(
         target: ClientTarget? = nil,
         contentMode: ExportContentMode? = nil,
-        supportedKindsOverride: Set<ProxyKind>? = nil
+        supportedKindsOverride: Set<ProxyKind>? = nil,
+        surgeDialect: SurgeDialect = .surge
     ) -> GeneratedConfiguration {
-        let request = configurationRequest(target: target, contentMode: contentMode, supportedKindsOverride: supportedKindsOverride)
+        let request = configurationRequest(target: target, contentMode: contentMode,
+                                           supportedKindsOverride: supportedKindsOverride,
+                                           surgeDialect: surgeDialect)
         if let cached = generationCache[request.key] { return cached.named(request.name) }
         configurationGenerationCount += 1
         let result = request.generate()
@@ -3435,7 +3439,8 @@ final class AppModel {
     func configurationRequest(
         target: ClientTarget? = nil,
         contentMode: ExportContentMode? = nil,
-        supportedKindsOverride: Set<ProxyKind>? = nil
+        supportedKindsOverride: Set<ProxyKind>? = nil,
+        surgeDialect: SurgeDialect = .surge
     ) -> ConfigurationRequest {
         let inputs = RequestInputs(nodes: nodes, sources: subscriptions, excludedNodes: excludedNodeIDs,
             nameFilter: nodeExportNameFilter,
@@ -3451,11 +3456,13 @@ final class AppModel {
             requestCache.removeAll(keepingCapacity: true)
         }
         let variant = RequestVariant(target: target ?? selectedTarget,
-            mode: contentMode ?? exportContentMode(for: target ?? selectedTarget), supportedKinds: supportedKindsOverride)
+            mode: contentMode ?? exportContentMode(for: target ?? selectedTarget), supportedKinds: supportedKindsOverride,
+            surgeDialect: surgeDialect)
         if let cached = requestCache[variant] { return cached }
         configurationRequestPreparationCount += 1
         let request = prepareConfigurationRequest(target: variant.target, contentMode: variant.mode,
-                                                   supportedKindsOverride: supportedKindsOverride)
+                                                   supportedKindsOverride: supportedKindsOverride,
+                                                   surgeDialect: surgeDialect)
         // Only the latest supported-kinds variant per client/mode is retained.
         requestCache = requestCache.filter { $0.key.target != variant.target || $0.key.mode != variant.mode }
         requestCache[variant] = request
@@ -3463,7 +3470,8 @@ final class AppModel {
     }
 
     private func prepareConfigurationRequest(
-        target: ClientTarget, contentMode: ExportContentMode, supportedKindsOverride: Set<ProxyKind>?
+        target: ClientTarget, contentMode: ExportContentMode, supportedKindsOverride: Set<ProxyKind>?,
+        surgeDialect: SurgeDialect
     ) -> ConfigurationRequest {
         let ruleRepository = self.ruleRepository
         let schemeRepository = self.schemeRepository
@@ -3479,8 +3487,11 @@ final class AppModel {
             .sorted()
             .joined(separator: "|")
             .hashValue ?? 0
+        // The Surfboard alias filters nodes the Surge export keeps, so the two
+        // must not share a cache entry.
         let excludedHash = excluded.map(\.rawValue).sorted().joined(separator: "|").hashValue
             ^ supportedKindsHash
+            ^ (surgeDialect == .surfboard ? "surfboard".hashValue : 0)
 
         // A node subscription is nodes only: no rules, no policy groups, so
         // none of the scheme materialization below applies to it. Producing the
@@ -3548,7 +3559,8 @@ final class AppModel {
                     preferRuleSets: preferRuleSets,
                     remoteSubscriptions: remoteSubscriptions,
                     sourceURLHashes: sourceURLHashes,
-                    supportedKindsOverride: supportedKindsOverride
+                    supportedKindsOverride: supportedKindsOverride,
+                    surgeDialect: surgeDialect
                 )
             } else {
                 generated = generator.generate(
@@ -3558,24 +3570,12 @@ final class AppModel {
                     countryCodes: currentCountryCodes,
                     excludedKinds: excluded,
                     remoteSubscriptions: remoteSubscriptions,
-                    supportedKindsOverride: supportedKindsOverride
+                    supportedKindsOverride: supportedKindsOverride,
+                    surgeDialect: surgeDialect
                 )
             }
             return TailnetConfigurationWriter().apply(tailnetExports, to: generated)
         }
-    }
-
-    /// The Surge profile with VLESS nodes added, served by a one-tap import
-    /// only when the requesting Surge build has VLESS. Nil when it would not
-    /// differ from the App Store baseline.
-    func surgeVLESSVariant(for configuration: GeneratedConfiguration) async -> GeneratedConfiguration? {
-        guard [.surge, .surgeMac].contains(configuration.target),
-              enabledNodes.contains(where: { $0.kind == .vless || $0.trustTunnel?.clientRandomAuthKey != nil })
-        else { return nil }
-        let request = configurationRequest(target: configuration.target, contentMode: configuration.contentMode,
-                                           supportedKindsOverride: SurgeClientCapabilities.vlessKinds)
-        let variant = await self.configuration(for: request)
-        return variant.supportedNodeCount > configuration.supportedNodeCount ? variant : nil
     }
 
     var isLANSharingActive: Bool { lanSharingURL != nil }
@@ -3611,12 +3611,6 @@ final class AppModel {
                 self?.configuration(target: target, contentMode: .nodesOnly)
                     ?? GeneratedConfiguration(target: target, content: "", supportedNodeCount: 0,
                         skippedNodeCount: 0, ruleCount: 0, contentMode: .nodesOnly)
-            },
-            surgeVLESSConfiguration: { [weak self] target, mode in
-                self?.configuration(target: target, contentMode: mode,
-                                    supportedKindsOverride: SurgeClientCapabilities.vlessKinds)
-                    ?? GeneratedConfiguration(target: target, content: "", supportedNodeCount: 0, skippedNodeCount: 0,
-                                              ruleCount: 0, contentMode: mode)
             }
         ) { [weak self] format in
             guard let self else {
@@ -3630,8 +3624,9 @@ final class AppModel {
             }
             return self.configuration(
                 target: format.generationTarget,
-                contentMode: .fullConfiguration,
-                supportedKindsOverride: format.supportedKindsOverride
+                contentMode: format.generationContentMode,
+                supportedKindsOverride: format.supportedKindsOverride,
+                surgeDialect: format.surgeDialect
             )
         }
         lanSubscriptionServer = server
@@ -4278,7 +4273,8 @@ final class AppModel {
             if Self.isCancellationMessage(source.lastError) { source.lastError = nil }
             return source
         }
-        nodes = snapshot.nodes
+        let parser = SubscriptionParser()
+        nodes = snapshot.nodes.map { parser.restoringSnellShadowTLS($0).withNormalizedSNI }
         importedSchemes = (snapshot.importedSchemes ?? []).map {
             RuleSchemeParser().restoringLegacySmartGroups(in: $0)
         }
@@ -4371,7 +4367,11 @@ final class AppModel {
             }
             // Upgrade the previous Mac default without overwriting a custom order.
             let previousFront: [ClientTarget] = [.shadowrocket, .surgeMac, .clashVerge, .clashMac, .flClash, .mihomoParty]
-            let previousDefault = previousFront + ClientTargetOrder.defaultOrder.filter { !previousFront.contains($0) }
+            // Targets added after that default (Pharos Pro) are appended by
+            // `normalized`, so they sit at the end of the order being compared.
+            let previousDefault = previousFront
+                + ClientTargetOrder.defaultOrder.filter { !previousFront.contains($0) && $0 != .pharos }
+                + [.pharos]
             if clientOrder == previousDefault {
                 clientOrder = ClientPlatform.mac.defaultOrder
             }
@@ -4701,7 +4701,7 @@ final class AppModel {
     nonisolated private static func nodeRefreshIdentity(_ node: ProxyNode) -> String {
         [
             node.kind.rawValue,
-            node.server.lowercased(),
+            (node.hostsSourceServer ?? node.server).lowercased(),
             String(node.port),
             node.name,
             node.rawURI,
@@ -4717,7 +4717,7 @@ final class AppModel {
     nonisolated static func nodeStableIdentity(_ node: ProxyNode) -> String {
         [
             node.kind.rawValue,
-            node.server.lowercased(),
+            (node.hostsSourceServer ?? node.server).lowercased(),
             String(node.port),
             node.password ?? "",
             node.uuid ?? "",

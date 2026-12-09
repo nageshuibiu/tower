@@ -71,6 +71,12 @@ struct ManualNodeDraft: Equatable {
 
     var masque: MASQUEOptions?
     private var masqueUDP: Bool?
+    /// The form has no ShadowTLS fields. Editing a wrapped SS / Snell node
+    /// must keep the wrapper as it was; dropping it saved a plain node that
+    /// exported without the ShadowTLS password and could not connect.
+    private var shadowTLS: ShadowTLSOptions?
+    private var shadowTLSUDPRelay: Bool?
+    private var shadowTLSFingerprint: String?
     var kind: ProxyKind = .shadowsocks
     var name = ""
     var server = ""
@@ -117,6 +123,8 @@ struct ManualNodeDraft: Equatable {
     var alpn = ""
     var realityPublicKey = ""
     var realityShortID = ""
+    /// Mihomo's `support-x25519mlkem768` (issue #57); off keeps its default.
+    var realitySupportsX25519MLKEM768 = false
     var certificateFingerprint = ""
     var fingerprint = "chrome"
     var flow = ""
@@ -164,6 +172,7 @@ struct ManualNodeDraft: Equatable {
         alpn: String = "",
         realityPublicKey: String = "",
         realityShortID: String = "",
+        realitySupportsX25519MLKEM768: Bool = false,
         certificateFingerprint: String = "",
         fingerprint: String = "chrome",
         flow: String = "",
@@ -209,6 +218,7 @@ struct ManualNodeDraft: Equatable {
         self.alpn = alpn
         self.realityPublicKey = realityPublicKey
         self.realityShortID = realityShortID
+        self.realitySupportsX25519MLKEM768 = realitySupportsX25519MLKEM768
         self.certificateFingerprint = certificateFingerprint
         self.fingerprint = fingerprint
         self.flow = flow
@@ -228,6 +238,11 @@ struct ManualNodeDraft: Equatable {
     init(node: ProxyNode) {
         masque = node.masque
         masqueUDP = node.udpRelayEnabled
+        if node.shadowTLS != nil {
+            shadowTLS = node.shadowTLS
+            shadowTLSUDPRelay = node.udpRelayEnabled
+            shadowTLSFingerprint = node.fingerprint
+        }
         sshPrivateKey = node.ssh?.privateKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         sshHostKey = node.ssh?.hostKeys.first ?? ""
         trustTunnelQUIC = node.trustTunnel?.quic ?? false
@@ -264,6 +279,7 @@ struct ManualNodeDraft: Equatable {
         alpn = node.alpn ?? ""
         realityPublicKey = node.realityPublicKey ?? ""
         realityShortID = node.realityShortID ?? ""
+        realitySupportsX25519MLKEM768 = node.realitySupportsX25519MLKEM768 == true
         certificateFingerprint = node.certificateFingerprint ?? ""
         fingerprint = node.fingerprint ?? "chrome"
         flow = node.flow ?? ""
@@ -550,6 +566,7 @@ struct ManualNodeDraft: Equatable {
             wireGuardPersistentKeepalive: kind == .wireguard ? Int(wireGuardPersistentKeepalive) : nil,
             wireGuardDNS: kind == .wireguard ? wireGuardDNS.nilIfBlank : nil,
             rawURI: "",
+            realitySupportsX25519MLKEM768: usesReality && realitySupportsX25519MLKEM768 ? true : nil,
             ssh: kind == .ssh ? SSHOptions(
                 privateKey: normalizedSSHKey.isEmpty ? nil : normalizedSSHKey + "\n",
                 hostKeys: normalizedSSHHostKey.isEmpty ? [] : [normalizedSSHHostKey]
@@ -559,6 +576,12 @@ struct ManualNodeDraft: Equatable {
                 clientRandomAuthKey: normalizedTrustTunnelAuthKey.isEmpty ? nil : normalizedTrustTunnelAuthKey
             ) : nil
         )
+        if let shadowTLS, [.shadowsocks, .snell].contains(kind) {
+            node.plugin = "shadow-tls"
+            node.shadowTLS = shadowTLS
+            node.udpRelayEnabled = shadowTLSUDPRelay
+            node.fingerprint = shadowTLSFingerprint
+        }
         if kind == .trustTunnel, node.trustTunnel?.clientRandomAuthKey != nil, !node.sendsTrustTunnelSNI {
             throw ManualNodeValidationError.trustTunnelAuthKeyNeedsSNI
         }
