@@ -1,5 +1,14 @@
 # 当前交接
 
+## 1.0.34（85）TestFlight（2026-12-13）
+
+- 只递增构建号，版本仍是 1.0.34（App Store 上架的是 1.0.33）。内容：84 之后的全部「未发布」各节——QuanX 证书校验、第一轮审计修复（`cb7619b`）、Loon 3.5.4 的 gRPC / Snell / Gecko / XHTTP / Encryption / mieru / Tailscale / `sni`、明文 Trojan 拒绝、首页地图提示移除、Egern 2.22（`9b19cd8`）、第二轮审计修复（`89adc54`）。更新日志 `docs/releases/1.0.34.md`。
+- ACL4SSR 更新到上游 `ecd741b`（规则内容与 `079be51` 相同，只有固定的提交号变化）：产物独立发布于 `e243606`，清单绑定该提交（本机 mihomo 1.19.31 / sing-box 1.14.2），`--verify-published` 回读 207 个文件通过。
+- 完整 TowerTests：XCTest 1610 项（9 跳过）、Swift Testing 106 项通过；发布脚本测试、本地化检查通过。发布提交 `d9b7f13`。
+- 本机 asc 归档两端，核对 `com.jzb.tower` 1.0.34（85），Mac 为 arm64 / x86_64；云签名导出、上传后处理均为 VALID，已加入外部组「测试」并提交 Beta 审核（审核结果待回读）。私有归档与日志在 `~/Builds/Tower-1.0.34-85/`。没有提交 App Store 审核。
+- Mac 直接分发：同一 Mac 归档 Developer ID 导出并公证，`stapler validate`、严格签名、Gatekeeper（Notarized Developer ID）、双架构与 DMG 挂载复核通过。GitHub [v1.0.34-85](https://github.com/pengchujin/tower/releases/tag/v1.0.34-85)（tag 指向 `d9b7f13`）已公开并设为 Latest，回下载 SHA-256 一致：`f6cba1d5bb82836fae2529a8cd96838bd0940e2c482eba4703f36d6130366e78`。
+- README 下载入口改为 v1.0.34-85；Homebrew cask 更新为 1.0.34,85（tap `8259971`），`brew audit` 通过，`brew style` 只报保留的 `depends_on` 三元式；本机 `brew upgrade --cask` 后 1.0.34（85）严格签名、Gatekeeper 通过、保留隔离标记；从 Finder 打开、主界面可交互尚未人工确认。
+
 ## 1.0.34（84）TestFlight 与 Mac 分发（2026-12-04）
 
 - 内容：Pharos Pro 导出目标与一键导入（#55，`7886eb1`）、QuanX 1.9.0 Hysteria 2（`200da97`）、SNI 去掉 `http(s)://` 和 ML-KEM VLESS 自动带 `support-x25519mlkem768`（#59，`188e54d`）、Snell `obfs-opts` ShadowTLS（`d94426f`）。更新日志 `docs/releases/1.0.34.md`。
@@ -18,7 +27,7 @@
 
 - 只递增构建号，修 81 的 TestFlight 反馈「ShadowTLS 的 Snell 节点，shadow 的 password 没有带上」：81 之前粘贴保存的本地 Snell 节点启动时按原始行补回 ShadowTLS；编辑节点（含 SS + ShadowTLS）不再丢掉 ShadowTLS；Clash 订阅 Snell 的 `plugin: shadow-tls` 被解析，其他插件跳过。修复提交 `839ec7e`，完整 TowerTests 1440 项通过。
 - 发布提交 `afcc4b0`，ACL4SSR 仍是上游最新 `a7bdd9c`。本机 asc 归档两端，核对 `com.jzb.tower` 1.0.34（82），Mac 为 arm64 / x86_64。两端上传后 Apple 处理为 VALID，已加入外部组「测试」并提交 Beta 审核。私有归档与日志在 `~/Builds/Tower-1.0.34-82/`。这次没有做 Mac 直接分发（DMG / GitHub Release / Homebrew 仍是 81），也没有提交 App Store 审核。
-- 已知未处理：完整 Surge 配置订阅的 `[Proxy]` 段只认 SS 和 MASQUE 行，Snell 行整条被拒绝。
+- 已知未处理：完整 Surge 配置订阅的 `[Proxy]` 段只认 SS 和 MASQUE 行，Snell 行整条被拒绝。（2026-12-09 已修：`[Proxy]` 接入 `parseSnellLine`，见「外部审计修复」。）
 
 ## 1.0.34（81）TestFlight 与 Mac 分发（2026-11-23）
 
@@ -38,6 +47,98 @@
 - App Store：用户决定撤回审核中的 1.0.32（79）、改提 1.0.33（80）。执行时 iOS 1.0.32 已通过审核并上架，因此 iOS 新建 1.0.33（从 1.0.32 复制元数据）；Mac 1.0.32 撤回（DEVELOPER_REJECTED）后把同一版本改名为 1.0.33。两端写入简体 / 繁体 / 英文更新日志、绑定构建 80。等旧 Mac 审核从 CANCELING 变为 COMPLETE 后再提交，回读两端均为 WAITING_FOR_REVIEW。第一次 Mac 提交失败时留下一个空的草稿提交 `9908db20`（READY_FOR_REVIEW、没有任何条目），API 不能取消未提交的草稿，无害，保留。
 - Mac 直接分发：Developer ID 导出并公证，`stapler validate`、严格签名、Gatekeeper（Notarized Developer ID）、双架构与 DMG 挂载复核通过。GitHub [v1.0.33-80](https://github.com/pengchujin/tower/releases/tag/v1.0.33-80)（tag 指向 `7b24f37`）已公开并设为 Latest，回下载 SHA-256 一致：`ead0aacf956c8389a8b81160c691c0dbaea4d2d3eeab9953b46f3f6881213715`。
 - README 下载入口改为 v1.0.33-80；Homebrew cask 更新为 1.0.33,80（tap `08eb70b`），`brew style` / `brew audit` 通过，`brew reinstall --cask` 后 1.0.33（80）严格签名、Gatekeeper 通过、保留隔离标记；从 Finder 打开、主界面可交互尚未人工确认。
+
+## 未发布：第二轮审计修复（2026-12-11，2026-12-13 复核后提交）
+
+- **配置生成**：Surfboard 不写 `hijack-dns`、不写 Tailscale，规则选项只留 `no-resolve`，节点导出和预设规则也按 Surfboard 过滤；Loon / QuanX 写 DoH / DoQ（Loon 另有 DoH3），QuanX 加 `no-ipv6`；Egern 新增 `ipv6` 和 `dns`（`bootstrap` / `upstreams` / `forward`，字段见 [Egern DNS 文档](https://egernapp.com/docs/configuration/dns)）、Snell 混淆，`udp_relay` 和 TLS 字段只写给接受它们的类型，SOCKS / HTTP REALITY 跳过；mihomo / sing-box 把 REALITY 算作 TLS；sing-box 归一指纹、WireGuard 只走 `endpoints`、内联规则快速路径去引号并拒绝未知选项、远程 DNS 不再走没有节点的组；QuanX 正则逗号转义重写，凭据含分隔符的 mieru 跳过；Loon 写 ALPN。
+- **规则语法与 DNS**：`src` / `no-resolve` 按选项键识别；sing-box DNS 规则支持 DOMAIN-REGEX / WILDCARD；全局模式路由规则排在 `resolve` 前；规则集下载走代理。
+- **规则方案导入**：下载用不缓存的临时会话，拒绝 HTTPS→HTTP 跳转和 HTML 页面；去 BOM、`[Proxy Group]` 判断更严、读 `doh-server` / `doq-server` / `doh3-server`、修 YAML 块标量缩进、不再保存 `policy-path`；脱敏另去掉 `[MITM]`、`[Tailscale …]`、`#!MANAGED-CONFIG`、`http-api`。
+- **订阅与节点解析**：BOM、段标题后的注释、块状 `xhttp-opts`、一行多链接拆分、端口范围、JSON 布尔、WireGuard reserved、mieru `port: 0`、非有限的到期时间。混合粘贴拆成订阅 + 节点；编辑表单不再自动打开 TLS，`flow` 只给 VLESS，SSR / Hysteria 默认值修正。
+- **本地服务**：停止 / 启动用代号防竞态，重置数据时发停止通知；UA 不再做百分号解码。
+- **iCloud 同步**：journal 读取和已压缩 ID 合并改为协调读写，历史目录协调删除，清缓存。
+- **其他**：内存警告时清缓存；ICMP 在探测队列外解析 DNS 并取消超时；UDP mieru、QUIC TrustTunnel、MASQUE 不参加 TCP 测速；二维码临时文件取消即删，导出清理含隐藏文件；配置编辑器不折行、行号栏修正；Tailscale（加 Loon 3.5.4）和 TrustTunnel（Surge 6）文案更新。测试：`AuditFixes20261211Tests`。
+- **2026-12-13 复核时补的三处**：一键导入准备中被「重置数据」取消时不再弹原始错误、也不再退回分享面板（`ExportView` 捕获 `CancellationError`）；一行多个链接且备注带空格（`ss://…#香港 01 ss://…#日本 02`）时按链接拆分，后面的非链接词接回前一个链接的备注，不再把第二个节点连同凭据吞进第一个的名字；Egern DNS 值经 `yaml()` 加引号。各带回归测试。
+- 复核遗留（低）：混合粘贴先存订阅再解析节点，节点部分出错时订阅已保存，重试会重复；SS + ShadowTLS 会静默清掉用户选的 `http` 混淆（组合本身无效，应改为校验报错）。
+- 完整 TowerTests：XCTest 1610 项（9 跳过）、Swift Testing 106 项通过；本地化检查通过（1211 条）。Egern 的 DNS 段已随 2026-12-13 Egern 2.22 真机测试一起导入并连通。
+
+## 未发布：Egern 2.22 放开 XHTTP、HTTPUpgrade、VLESS Encryption、Snell v6（2026-12-13）
+
+- 依据：Egern 2.22.0 App Store 更新说明（2026-12-11）。[官方代理文档](https://egernapp.com/docs/configuration/proxies) 2026-12-13 还没写这些字段，字段名按 Egern 作者提给 Sub-Store 的 [PR #690](https://github.com/sub-store-org/Sub-Store/pull/690)（2.44.44 合入，2.44.51 起默认输出）。
+- **HTTPUpgrade**：VMess / VLESS 写 `transport.http_upgrade`，TLS 时写 `http_upgrade_tls`（带 `sni`、`skip_tls_verify`、证书指纹）；Trojan 写顶层 `http_upgrade`（TLS 仍在顶层字段）。只写 `path`（去掉 `ed`）和 `headers.Host`，不写 `fast_open`。REALITY over HTTPUpgrade 跳过（Xray 不支持）。
+- **XHTTP**（VMess / VLESS）：`transport.xhttp` 写 `path`、`host`、`mode`、始终写 `tls`（Egern 缺省走 TLS，明文要写 `false`）、`sni`、`reality`、`alpn`、`skip_tls_verify`，证书指纹只在普通 TLS 下写。`alpn` 按 Xray decideHTTPVersion：只有单独一个 `http/1.1` / `h2`，或普通 TLS 下的 `h3` 才写。Egern 走 HTTP/1.1 时只有 `packet-up`，所以明文 `stream-up` / `stream-one` 没指定版本时写 `alpn: h2`（h2c），指定了 `http/1.1` 的跳过；未知 mode、REALITY 缺公钥的跳过（`ConfigurationGenerator.egernXHTTP`）。`extra` / 上下行分离塔台本来就在导入时拒绝。
+- **VLESS Encryption**：写 `encryption:` 原值，形状按 `surgeAcceptsVLESSEncryption` 校验。Vision 只写在 RAW 上，或开了 Encryption 时的任意传输上；其他组合（例如 Vision over ws / gRPC 不带 Encryption）改为跳过计数。
+- **Snell**：v6 放开（带混淆跳过；塔台只导入默认 `mode`，所以不写 `mode`）；v4 / v5 带 TLS 混淆跳过（2.22 更新说明写明会拒绝）。
+- 没做：Hy2 `bandwidth_up` / `bandwidth_down`——塔台不解析 Hy2 的带宽（只有 Hysteria 1 有），没有可写的值。
+- 测试：新增 `Egern222ExportTests`（6 项）和 `QuanXNewsRegressionTests.testEgernSkipsSnellV4V5WithTLSObfs`；`ProtocolAuditTests`、`TransportGenerationTests` 里原先断言「Egern 跳过 XHTTP / Encryption」的改为断言写法。完整 TowerTests：XCTest 1582 项（10 跳过）通过。服务端自测（本机 Xray 26.3.27、mihomo 1.19.35 服务端，mihomo 1.19.35 / Xray 客户端）10 个节点都连通。真机（2026-12-13，Egern 2.22.0）：VMess / VLESS / Trojan HTTPUpgrade（明文、TLS）、VLESS XHTTP TLS `packet-up`、VMess XHTTP 明文、VLESS XHTTP REALITY、Encryption + Vision over XHTTP、Encryption RAW、VLESS XHTTP 明文 `stream-up`（写成 `alpn: h2`）、Snell v6 共 10 个节点测速通过，服务端日志有手机的连接；Snell v4 TLS 混淆、不带 Encryption 的 VLESS WS + Vision 按预期跳过。未验：UDP、XHTTP `h3`、证书指纹（测试节点都是跳过证书校验）。
+
+## 未发布：mieru、Loon Tailscale、Loon `sni`（2026-12-11）
+
+- **mieru**：新增 `ProxyKind.mieru` 和 `MieruOptions`（传输、端口区间、多路复用、握手模式、traffic pattern）。从 mihomo / Stash YAML 和 `mierus://` 简单链接导入，分享时生成 `mierus://`；写给 Clash 系、Stash、Loon 和 QuanX（后两者只 TCP；QuanX 依据官方 sample.conf，带 `traffic-pattern` 的跳过），其他客户端跳过。手动添加表单只有用户名、密码和 TCP / UDP；编辑导入的节点时端口区间（端口仍是区间起点时）、多路复用、握手模式、traffic pattern 原样保留。写法和依据见 [CLIENT-COMPATIBILITY](CLIENT-COMPATIBILITY.md#mieru未发布)。测试：`MieruTests`。服务端自测（本机 mihomo 1.19.31 mieru 监听）：TCP 单端口、UDP 端口区间都连通。
+- **Loon Tailscale**：`TailnetConfigurationWriter` 加 `.loon`，写 `名称 = tailscale,auth-key="…",control-url="…",hostname=…,accept-routes=true`，规则放 `[Rule]` 最前。没有 Key 时 Loon 可在浏览器登录，所以不写 Key、也不提示。写法见 [TAILSCALE](TAILSCALE.md#loon354-build-1016)。测试：`TailnetTests`。**待真机**：每次重新导入写同一个 Key 会不会多注册一台设备。
+- **Loon `sni`**：非 REALITY 的 TLS 节点也从 `tls-name` 改写 `sni`（Loon 现行文档只写 `sni`）。
+- 真机（2026-12-11，Loon 3.5.4）：Snell v4 + HTTP 混淆、XHTTP 和 gRPC 上的 VLESS Encryption + Vision、mieru TCP 都测速通过，服务端日志有手机连接；mieru UDP 节点按预期跳过。Tailscale（官方控制服务器）：Loon 注册为 `tower-loon`，手机经 Loon 用 Tailscale IP 打开 Mac 上只监听 tailnet 地址的网页，服务端日志来源是 `tower-loon` 的地址，`tailscale status` 显示 active（经 DERP 中继）。空闲约 5 分钟后变成离线，是 Loon 的 `idle-session-timeout`（默认 300 秒）在起作用，有流量时会重连；节点测速显示「无在线设备」不代表不可用。重复导入会不会多注册设备还没确认。gRPC UDP 仍未验（测速只走 TCP）。完整 TowerTests：XCTest 1575 项（9 跳过）、Swift Testing 106 项通过。
+
+## 未发布：Loon 3.5.4 放开 Snell、Gecko、XHTTP、Encryption（2026-12-11）
+
+- 依据：[Loon 节点文档](https://nsloon.app/docs/Node/)（Loon 3.5.4，App Store 2026-12-10）。
+- **Snell**（文档写明 3.5.4 build 1017 起）：`.loon` 加入 `.snell`。写 `Snell,服务器,端口,"PSK",version=4|5`，HTTP 混淆写 `obfs-name=http` + `obfs-host`，`udp` 跟随节点。v1–v3、v6、没写版本、TLS 混淆、ShadowTLS 跳过计数（文档只有 v4/v5、none/http；v5 QUIC Proxy Mode Loon 尚不支持，塔台也不建模）。文档没提 OpenSnell。
+- **Hy2 Gecko**：`gecko-password=` 裸写，与真机验证过的 `salamander-password` 同一写法（文档示例带引号，3.5.1 上 Salamander 带引号时引号成了密钥的一部分）；其他混淆仍跳过。
+- **XHTTP**（只 VLESS）：`transport=xhttp`、`path`、`host`，`xhttp-mode` 只在 `packet-up` / `stream-up` / `stream-one` 时写（`auto` 不写）；带 `extra` 的链接本来就在解析时拒绝。Vision 只在同时开 Encryption 时才写到 gRPC / XHTTP 上。
+- **VLESS Encryption**：Xray 的 `mlkem768x25519plus.<mode>.<rtt>[.<padding>…].<key>…` 拆成 `encryption-mode` / `encryption-rtt` / `encryption-public-keys`（`.` 连接）/ `encryption-padding`（`ConfigurationGenerator.loonVLESSEncryption`，形状不对就跳过）。没有 padding 段时不写，Loon 用自己的默认值。
+- 测试：`TransportGenerationTests` 新增四组；`SnellTests`、`ProtocolAuditTests` 里原先断言「Loon 跳过 Snell / Gecko / Encryption」的用例改为断言写法。完整 TowerTests：XCTest 1562 项（9 跳过）、Swift Testing 106 项通过。
+- 服务端自测（本机 mihomo）：本机 sing-box 的 Snell v5、Hy2 Gecko，本机 Xray 的 XHTTP `packet-up`，审计服务器的 REALITY XHTTP、VLESS Encryption 都连通。Snell v4 和 HTTP 混淆没有可用的服务端（本机 sing-box 只支持 Snell v5、不支持 obfs），只有单元测试。真机（2026-12-11，Loon 3.5.4）：Snell v5、Hy2 Gecko、XHTTP `packet-up`、REALITY XHTTP、VLESS Encryption 五个节点测速通过，本机服务端日志里有手机的连接；Loon 把 Snell 节点显示为「opensnell」。
+
+## 未发布：明文 Trojan 链接改为拒绝（2026-12-11）
+
+- 问题：`parseStandardURL` 把所有 `trojan://` 都标成 TLS，`security=none`（h2c gRPC、前面有 TLS 终结的服务端）也一样，导入后看起来正常、所有客户端都连不上，违反 CLAUDE.md 第 12 条。
+- 塔台的 Trojan 一律按 TLS 建模：手动添加强制 TLS（`LocalNodeImport` 的 `requiresTLS`），各导出端都按 TLS 写，旧版本存下的 TLS Trojan 节点可能是 `tls: false`（`testQuanXTrojanWebsocketIsSecureForPreviouslyStoredNodes`）。所以不改模型，明确写了 `security=none` 的链接在解析时拒绝并计入跳过；没写 `security` 或写 `tls` 的照常按 TLS 导入。
+- 同时去掉上一个提交里 Loon Trojan gRPC 在 `tls == false` 时写 `over-tls=false` 的分支：它会把旧存储的 TLS 节点写成明文。
+- 测试：`TransportGenerationTests` 新增明文 Trojan 拒绝与计数、旧存储 Trojan gRPC 仍按 TLS 写；Transport / SubscriptionParser / ImportHardening / LocalNodeImport / ProtocolAudit / NodeExportParity / CodexReviewRegression 共 148 项通过。
+
+## 未发布：Loon 3.5.4 放开 gRPC（2026-12-11）
+
+- 依据：Loon 3.5.4 正式版（App Store 2026-12-10）和官方 [节点文档 gRPC 一节](https://nsloon.app/docs/Node/#grpc)：VMess / VLESS / Trojan 都可 `transport=grpc`，服务名写 `grpc-service-name`，`host` 是 HTTP/2 `:authority`，TLS、REALITY、h2c（`over-tls=false`）都支持。
+- `canExpressTransport` 的 `.loon` 分支放开 gRPC；带 `flow` 的 VLESS gRPC 仍跳过计数（Loon 要求 Vision over gRPC 同时开 VLESS Encryption，塔台还没给 Loon 写 Encryption）。
+- `loonNode`：gRPC 写 `grpc-service-name="<原值>"`（前导 `/` 的自定义路径原样保留）和 `host=`，不写 `path=`；Trojan 不写 `over-tls`（塔台的 Trojan 一律 TLS，旧存储节点的 `tls: false` 不可信），`alpn` 只在单值 `h2` 时写（Loon 文档：gRPC 只认 `h2`）。`grpc-mode` / `grpc-mux-max-streams` 没有建模，按 Loon 默认 gun、单流。非 REALITY 的 TLS 名仍写 `tls-name`，与 WS 一致（是否改 `sni` 见 TODO「等用户决定」）。
+- 测试：`TransportGenerationTests` 新增 Loon gRPC 行形状、REALITY、Vision 跳过；Transport / ProtocolAudit / NodeExportParity / ConfigurationGenerator 共 100 项通过。真机（2026-12-11，Loon 3.5.4）：VMess TLS、VLESS REALITY、Trojan TLS、VLESS TLS（sing-box 服务端）、带 authority 的 VLESS、VMess h2c 六个 gRPC 节点测速通过，Vision gRPC 在导出时跳过。
+- `Scripts/install_device.zsh`：`set -e` 会传进找团队的命令替换，本机有缺 `get-task-allow` / `ProvisionedDevices` 的描述文件（如 App Store 那份）时整个扫描提前退出，报「没有找到唯一的塔台开发团队」。三处 `PlistBuddy` 读取加 `|| true`。
+
+## 未发布：外部审计修复（2026-12-09）
+
+- 来源：外部审计报告（基线 `a618027`）。每条先对照代码复现，属实才修，修复都带回归测试。提交 `cb7619b`，遗留项记在 TODO「外部审计遗留」。
+- **订阅导入**（`SubscriptionParser` / `LocalNodeImport` / `SourceInputDetector`）：
+  - 一行有两个及以上 `://` 才按空白拆分：未编码空格的备注、IPv6 Snell、带冒号指纹的 MASQUE、带空格的 `STATUS=` 行不再丢失或截断。
+  - Clash 块状 `obfs-opts` 带前缀解析（Snell 不再被拒）；`https` / hysteria / hysteria2 / tuic / anytls 默认 TLS；读取 AnyTLS 三个会话参数和 TrustTunnel `client-random-auth-key`（非法时拒绝并计入跳过）。
+  - Trojan / AnyTLS / Hysteria / Hy2 的 `user:pass` 整段作密码；旧 VMess `tls-verification` 极性改正。
+  - 编辑本地节点保留表单不显示的字段：端口跳跃、VLESS encryption、XHTTP mode、v2ray-plugin、非 REALITY uTLS 指纹、SSH 密钥相关、UDP 开关、hosts 来源。
+  - Surge `[Proxy]` 读 Snell，`direct` / `reject` 不计入跳过；订阅响应体上限 16 MB（边下边计数）。
+  - 行内 `# 注释`、名称中的 `+`、SS 末尾 `/` 与 `Plugin=` 大小写、v2rayN VMess JSON 字段、WARP Base64 `reserved`、`filename*=`、无 padding / URL-safe Profile-Title、毫秒 `expire`、带 Basic Auth 的订阅地址。
+- **配置导出**（`ConfigurationGenerator` 等）：
+  - Clash 规则行和 `MATCH` 在会被 YAML 截断时加引号；mihomo 系写 `dns.ipv6`；VMess / VLESS + TLS 写 `alpn`；分享链接 VLESS + 普通 TLS 保留 `flow`。
+  - Hiddify 的 WireGuard 改写 `endpoints`（hiddify-core 4.0.4 起支持）；`block` 出站保留（1.14.2 仍接受）。
+  - IP-CIDR / IP-CIDR6 / IP-ASN / GEOIP 在所有编译型客户端自动加 `no-resolve`（带 `src` 的除外，mihomo 结尾 GEOIP 例外不变）；`src` 只放行给 Surge 系和 mihomo 系。
+  - QuanX：simple-obfs TLS 写 `obfs=tls`，Reality 不依赖 `node.tls`，正则里的字面逗号写 `\x2C`（量词 `{1,3}` 无法转义）。
+  - 端口跳跃分隔符按客户端；WireGuard 地址去掉 `/32`，Loon 纯 IPv6 不写空 `interface-ip`；Surfboard 按手册限制组类型、规则类型和内置策略，不写内联 `[Ruleset]` 和图标。
+  - mihomo GUI 组参数按各自文档放行；Loon / Surge 多值 alpn 加引号；Loon Reality 用 `sni`；Surge TrustTunnel 写证书指纹；Surge Snell 按版本限制 obfs；`yaml()` 转义控制字符和 U+2028/2029。
+- **传输与规则方案**：
+  - 导入方案脱敏 `[WireGuard*]`、`[server_local]`、`[server_remote]`、`[Remote Proxy]`、`policy-path`、`secret` 等；规则下载去 BOM、不走 HTTP 缓存、配置 8 MB / 规则列表 16 MB 上限；YAML 读取支持完整转义和块标量，`sanitizedLines` 不再回退成原始行。
+  - 规则方案语法：`FINALCH`、注释里的 `[policy]`、Surge 等号两侧空格、`include-all-providers`、各种 DNS 缩进。
+  - 局域网 sing-box 去掉 `supportedKindsOverride`；局域网与回环服务发送完再关闭、读超时可取消、最多 16 个连接、停止时关闭在途连接、配置在后台生成；响应头过滤控制字符，`Content-Type` 跟随扩展名；网卡排序为全序。
+  - 一键导入后台任务在过期回调里同步结束，回前台释放断言；端口被占用时回退。
+  - `TowerExports` / `TowerQRCodes` 在启动、重置时清空，进后台只删 5 分钟以前的；分享面板关闭即删二维码 PNG，局域网二维码只在内存生成；重置时轮换一键导入令牌；导出 PNG 留 4 模块白边。
+  - UA 识别把内嵌内核的 App 排在内核名前，补 SFA/SFI/SFM/SFT 等；`?target=` 不区分大小写；Shadowrocket / QuanX 节点名编码。
+- **性能**：配置编辑器批量高亮、行号只排版可见区域、移动光标复用行表、行数统计不分配数组；规则组详情可见行只算一次，「目前会走…」试算 250 ms 防抖（仍在主线程）；导出页长列表超 40 条用 `LazyVStack`，`filterableKinds` 只算一次。
+- **核实不成立未改**：Tailscale sing-box 规则（同一条里域名与 `ip_cidr` 是 OR）、Surfboard `encrypted-dns-server`（手册正式写法）、BOM（UTF-8 解码已去除）、块状 `xhttp-opts`、Tab 缩进（YAML 规范禁止）、地图手势期间标注规划（已跳过）。
+- **脚本与 UI 测试**：`update_acl4ssr_rules.py` 版本常量改为 `079be51`；过期 UI 用例改为匹配「N 条 · N 个策略组」整段、`ProxyMedia` 关键词换成 `bbcfmt`、适配 iOS 26 弹窗和粘贴模式键盘。
+- 验证：完整 TowerTests XCTest 1554 项（9 跳过）、Swift Testing 106 项通过；此前失败的 9 个 TowerInteraction 用例通过；生成配置经本机 mihomo 1.19.31 / sing-box 1.14.2 检查通过。已覆盖安装到 iPhone 并启动，真机验收见 TODO。
+
+## 未发布：QuanX 显式开启证书校验（2026-12-08）
+
+- 依据：官方 [sample.conf](https://raw.githubusercontent.com/crossutility/Quantumult-X/master/sample.conf)（v1.9.0 build 973）写明 `tls-verification` 是证书校验总开关，**省略即 false**，此时 `tls-cert-sha256` / `tls-pubkey-sha256` 也被忽略。
+- 之前 `ConfigurationGenerator.appendQuanXTLS` 只在跳过校验时写 `tls-verification=false`，导致导到 QuanX 的 TLS 节点（含 Hysteria 2）都不校验证书，证书指纹也不生效。
+- 现在非 Reality 的 TLS 节点总写 `tls-verification`：不跳过校验时为 `true`；带证书指纹时也写 `true`，即使来源要求跳过校验（sample.conf：自签证书应保持开启并设置哈希）。Reality 不写。
+- 测试：`QuanXCertificatePolicyTests` 新增 3 项，QuanX 相关 43 个测试类共 617 项通过（4 项跳过）。
+- 2026-12-08 真机通过（QuanX 1.9.0，本机 sing-box Trojan 服务端 + 自签证书，每个节点单独端口，按服务端日志判定）：正确指纹 + `true` 能连并转发；错误指纹 + `true`、无指纹 + `true` 都在 TLS 握手时被客户端断开（`TLS handshake: EOF`），没有转发流量；`false` 能连。测试时要在策略组里手动选中节点，只在节点列表里点一下不会切换，看上去「都能上网」其实全走了第一个节点。
 
 ## 未发布：QuanX 1.9.0 放开 Hysteria 2（2026-12-04）
 
@@ -294,7 +395,7 @@
   - 曾给 mihomo 系的 rule-provider 加 `proxy:`（以为不设就直连），本机实测后撤回：不设时 mihomo 按配置自己的规则下载，raw.githubusercontent.com 命中 `DOMAIN-KEYWORD,github` 经「🚀 节点选择」出去；固定 `proxy:` 反而绕开用户选择和自动选择。
   - Stash 读用户导入的 domain / ipcidr MRS（Stash 3.1.0 起）；CLAUDE.md 第 25 条同步。
   - Hiddify 4.0（内置 sing-box 1.13.0，已从 App 二进制确认）改用内置 SRS，下载用 `download_detour`（1.13 还没有 `http_client`）。
-  - 「我的规则集」里没有链接的连续规则：Surge 写成 `[Ruleset tower-local-N]`，mihomo 系和 Stash 写成 `type: inline` provider（纯域名用 domain、纯 IP 用 ipcidr，否则 classical）。只收 `TYPE,value`（IP 可带 `no-resolve`）和 ASCII 值；一条规则不成集；分组补充规则仍逐条在最前。mihomo / Stash 的 IP 规则带不带 `no-resolve` 不混在一个集合里（逐条时 mihomo 只保留源写的，Surge 一律加）。最低版本：Surge Mac 5.3.1、mihomo 1.19.1、Stash iOS 3.6 / macOS 4.3。
+  - 「我的规则集」里没有链接的连续规则：Surge 写成 `[Ruleset tower-local-N]`，mihomo 系和 Stash 写成 `type: inline` provider（纯域名用 domain、纯 IP 用 ipcidr，否则 classical）。只收 `TYPE,value`（IP 可带 `no-resolve`）和 ASCII 值；一条规则不成集；分组补充规则仍逐条在最前。mihomo / Stash 的 IP 规则带不带 `no-resolve` 不混在一个集合里（逐条时 mihomo 只保留源写的，Surge 一律加）。2026-12-09 起所有编译型客户端都自动加 `no-resolve`，内联规则集不再按来源行拆分，见「外部审计修复」。最低版本：Surge Mac 5.3.1、mihomo 1.19.1、Stash iOS 3.6 / macOS 4.3。
 - **第二批（需要发布产物）**：更新器为每个内置列表新增 `_loon.list`、`_quanx.list`、`_egern.yaml`、`_singbox_domain.srs`，以及 `Tower_GEOIP_CN_loon.list`、`Tower_GEOIP_CN_quanx.list`、`Tower_catch_all_quanx.list`。
   - Loon / QuanX 先匹配全部本地规则再匹配远程列表，所以方案结尾的 `GEOIP,CN` 和 QuanX 的 DNS 保护兜底规则也换成远程列表，排在最后；规划器判断「远程列表后面还有没有本地规则」时，忽略目标客户端本来就写不出的规则（例如 Loon 的 `PROCESS-NAME`）。
   - sing-box MT 的 DNS 规则改为引用纯域名 SRS（DNS 规则只能按查询的域名判断，不能带 IP 集合），不再把 1 万多个域名展开写进 DNS 规则。
@@ -1648,7 +1749,7 @@
 ## Surge 网段规则 DNS 警告补修（1.0.12）
 
 - 旧修复只给 GEOIP 补 no-resolve，Self-Configuration 等方案内联的 IPv4 / IPv6 网段仍可能出现在后续域名规则之前，触发 Surge 的额外 DNS 查询警告。
-- Surge / Surge Mac 导出对内联 IP-CIDR、IP-CIDR6、IP6-CIDR、IP-ASN 补 no-resolve；保留已有标志、策略组和规则顺序，其他客户端维持原行为。未解析域名跳过这些 IP 规则，已知 IP 仍可匹配；不把此修改表述为托管 HTTP 400 修复。
+- Surge / Surge Mac 导出对内联 IP-CIDR、IP-CIDR6、IP6-CIDR、IP-ASN 补 no-resolve；保留已有标志、策略组和规则顺序，其他客户端维持原行为（2026-12-09 起所有编译型客户端都自动加，见「外部审计修复」）。未解析域名跳过这些 IP 规则，已知 IP 仍可匹配；不把此修改表述为托管 HTTP 400 修复。
 - 新增回归先复现失败再修复，覆盖两端和其他目标的生成；Mac 核心测试 1049 项通过、33 项环境跳过、零失败。用户原配置及补齐标志后的本地副本均通过 Surge CLI 语法检查；该检查不能替代 iPhone 端实际导入验证。iPhone / Mac 开发版已安装启动，版本仍为 1.0.11 (49)，未发布。
 
 ## 临时导入链接有效期（1.0.12）
@@ -1947,7 +2048,7 @@ Karing YAML 不再丢失 AnyTLS / SOCKS / HTTP 的 Reality 以及原生 SS TLS �
 
 ### 首次勾选订阅时定位提示闪烁（2026-09-07）
 
-- 地图异步生成期间，不再用上一份或初始空的地图结果显示“还不能定位节点”。只有与当前节点、国家结果和查询完成状态匹配的展示快照才可显示定位失败提示。
+- 地图异步生成期间，不再用上一份或初始空的地图结果显示“还不能定位节点”。只有与当前节点、国家结果和查询完成状态匹配的展示快照才可显示定位失败提示。（2026-12-11 起这条提示已整体移除：勾选节点和首次打开时它仍会一闪而过并推动下方卡片，地图本身已能表达没有可定位的节点。）
 - 将尚未完成查询的节点与查询完成但仍不能定位的节点区分；失败查询即便没有新增国家代码，也会触发地图展示更新。
 - 增加回归覆盖：查询中不计入无法定位，查询失败后正常计数，成功后显示国家，完成状态改变会更新展示版本。
 - 验证：NodeRegionResolverTests 定向测试及 Tower 全量测试通过，git diff --check 通过。开发版 1.0.7 (44) 已覆盖安装到连接的 iPhone 并启动；首次勾选的实际视觉效果仍待用户真机复测。未上传 TestFlight。

@@ -1,5 +1,34 @@
 # 待办与待验证
 
+## 外部审计遗留（2026-12-09）
+
+修复见 HANDOFF「外部审计修复」（`cb7619b`）。
+
+### 待真机验收
+
+- [ ] 局域网订阅：热点、绑定 Wi-Fi、多连接、慢客户端、停止时断开在途连接；外部设备拉取时塔台界面不卡。
+- [ ] 一键导入：前后台来回切换、端口被占用时回退、大配置完整传完并正常关闭。
+- [ ] 导出的二维码 PNG（4 模块白边）能扫出；设置页内存二维码；分享中切后台不误删文件；`.complete` 文件保护。
+- [ ] 刷新几份订阅（真机改为边下边计数），流量和到期时间显示正确。
+- [ ] 规则方案完整文本编辑：大文本滚动、行号与代码对齐、光标移动时高亮行号跟随；VoiceOver 读全屏预览；导出页长列表滚动；「目前会走…」出现时机。
+- [ ] 编辑自建节点只改名字后保存，节点照常可用。
+
+### 等用户决定
+
+- [x] Loon 非 Reality 的 TLS 节点也从 `tls-name` 改用 `sni`（2026-12-11，见 HANDOFF「mieru、Loon Tailscale、Loon `sni`」）。
+- [ ] 在线订阅上限保持 16 MB，还是与本地导入统一为 8 MB（`maximumResponseBytes`）。
+
+### 这轮没做
+
+- [ ] 缺陷（漏分派）：sing-box DNS 策略（`action: resolve` 排在代理规则之前、默认 IPv6 与其他客户端不一致、`http_clients.detour` 可能指向 DIRECT、Reality `utls.fingerprint` 未校验）；Egern 忽略 DNS / IPv6 设置并写无效的 `skip_tls_verify` / `udp_relay`；Loon、QuanX 未写用户的加密 DNS，QuanX 关闭 IPv6 时未写 `no-ipv6`。
+- [ ] 文案：一键导入写「请在 3 分钟内切换」，iOS 后台实际约 30 秒（`ExportView.swift`）。
+- [ ] 二维码超过 2,331 字节时降低纠错等级；添加面板同时粘贴订阅地址和节点链接时丢掉订阅地址；扫码页回前台无条件重启。
+- [ ] 编辑器设了不折行但长行仍会折，折出的每段重复显示行号（改动前就有）。
+- [ ] 新导入格式：完整 Surge / Loon `[Proxy]` 全协议、sing-box JSON 节点与规则、QuanX `[server_local]`、SIP008、Base64 包裹的 YAML / INI、YAML 锚点和多行 flow；`containsNodeScheme` 补 `hy://`；`profile-update-interval`。
+- [ ] 新导入方式：`tower://` Scheme、「用塔台打开」与从文件导入、相册扫码、iPad / Mac 拖拽；局域网 `Profile-Title` / `ETag`；配置预览搜索与段落跳转；切网后更新局域网地址；Mac App Nap、复制订阅回退到回环、导入失败提示。
+- [ ] 新协议字段：pqv、ech、uot、smux、dialer-proxy、packet-encoding、port-hopping-interval，Hysteria 2 带宽导出，naive（mieru 已于 2026-12-11 做）。
+- [ ] 架构与性能：从 `AppModel` 拆出 `NodeDiagnosticsStore` 和后台 `PersistenceWriter`（写盘仍在主线程）、`probeRule` 移到后台、`ClientPicker` / `ClientFilterView` 滚动 PreferenceKey、`NodeSelection` 索引、内存警告与 `ConfigurationCache` 上限、`NodeLatencyService` 队列与取消、`CloudSyncStore` 协同、`CardSwipeRow` 双份渲染、生成器重复计算、编辑器初始化的全文正则。
+
 ## App Store 搜索元数据（2026-11-16）
 
 成稿在 [APP-STORE](APP-STORE.md#搜索字段)。2026-11-16 iOS / Mac 1.0.31 都在等审核，只能改宣传文本：已把 1.0.30 和 1.0.31 两端的简体宣传文本换成新稿，回读一致。用户决定其余字段等审核结束再改。
@@ -18,14 +47,18 @@
 
 ### 需要先用新内核或真机验证
 
+- [x] **QuanX 没写 `tls-verification=true`，证书完全不校验**（2026-12-08，官方 [sample.conf](https://raw.githubusercontent.com/crossutility/Quantumult-X/master/sample.conf) 更新到 v1.9.0 build 973 时写明）：`tls-verification` 是证书校验总开关，**不写等于 false**，此时 `tls-cert-sha256` / `tls-pubkey-sha256` 也被忽略。`ConfigurationGenerator.appendQuanXTLS` 只在跳过校验时写 `tls-verification=false`，从不写 `true`，所以导到 QuanX 的 TLS 节点（含 Hysteria 2）都不验证书，带证书指纹的节点指纹也不生效。Sub-Store 的 QuanX producer 一直写 `tls-verification=!skip-cert-verify`。修法：非 Reality 且不跳过校验时写 `tls-verification=true`，同步改 `ProxyIDNormalizationTests` 等断言，真机确认自签 + 指纹节点、普通节点都能连。 2026-12-08 已修并真机通过，见 HANDOFF。
+- [ ] **QuanX Hysteria 2 已写进官方 sample.conf**（同上）：`port-hopping` 支持「逗号分隔的端口和区间」（例 `443,20000-50000`），另有 `port-hopping-interval`（5–3600，默认 30）、`download-bandwidth`（Mbps）。塔台现在只写单个区间、多段列表只连主端口，注释和 [CLIENT-COMPATIBILITY](CLIENT-COMPATIBILITY.md)「QuanX 的 Hysteria 2」仍写着「sample.conf 还没写」。多段列表在逗号分隔的行里怎么写要先真机试（sample 没给多段示例）。同时 sample 新增 mieru 协议（`mieru=`），2026-12-11 已按它放开（见 HANDOFF「mieru、Loon Tailscale、Loon `sni`」）。
+
 - [x] **INI 系节点名里的 `//` 注释符**（2026-11-18，由 Sub-Store 2.44.16 [2a173b8](https://github.com/sub-store-org/Sub-Store/commit/2a173b8) 发现）：Surge 手册 [profile/format](https://manual.nssurge.com/profile/format.md) 写明 `#`、`;`、`//` 在行首是注释，前面带空格时是行内注释。`confName` 已把 `#`、`;` 换成全角，但没处理 `//`：节点名 `HK // Backup` 会让节点行和策略组成员列表从 ` //` 处被截断。2026-11-18 已修：`confName` 和 Tailscale `policyName` 把 `//` 换成 `／／`，见 HANDOFF。
 
 - [ ] **Hiddify 5.5**（正式）：内核换成 hiddify 的 sing-box 1.15 fork，塔台注释和文档仍按 1.13。用 hiddify-sing-box `check` 复验整份导出，再逐项决定：放开 VLESS XHTTP、Snell、TrustTunnel；规则集下载从已弃用的 `download_detour` 改为 `http_clients`；评估接上 `SingBoxDNSPolicy`。
+  - 2026-12-08：hiddify-core 已发 **v6.0.0** 正式 tag（go.mod 指向本地 hiddify-sing-box fork），但 hiddify-app v6.0.0 仍是预发布，等 App 正式版再按 6.0 复验。
 - [ ] **Stash iOS 3.6.5**（正式）：Snell v4/v5、Trojan/VMess REALITY、VLESS REALITY + ws/h2、XHTTP、VLESS Encryption、SSH host-key、MASQUE 复测。**Stash Mac 正式版仍是 4.2**，`.clash` 同时覆盖两端，放开前要么等 Mac 4.3，要么加版本偏好。
   - 2026-11-15：Stash iOS 正式版跳到 **5.0.0**（App Store 2026-11-14），新增 VLESS / Trojan 的 gRPC（gun）、VLESS splithttp、XHTTP padding / XMUX、规则 pre-matching 拦截、Tailscale 状态管理；MTProto 是 Stash 本机的 MTProto 代理服务器（给 Telegram 客户端连），不是出站节点，和导出无关。stash.wiki macOS 发布说明仍停在 **4.2.0**，wiki 标注 XHTTP 需 macOS 4.3+，所以 `.clash` 白名单仍不能放开；Mac 4.3 出来或做版本偏好时把 5.0 的这几项一并复测。
   - 2026-11-17 复核分拣：stash.wiki 两份发布说明的哈希变了，但正文仍分别停在 iOS 3.4.0 / macOS 4.2.0，没有新增 Mac 版本。逐项结论：gRPC（gun）塔台已经给 Stash 写 VLESS / Trojan `grpc`，不用改；splithttp 解析时已归一成 `xhttp`，和 XHTTP（wiki 标 iOS 3.6+ / macOS 4.3+）一起等 Mac；`pre-matching` 在 [rule-types](https://stash.wiki/en/rules/rule-types) 标 Beta、**iOS 3.7+ / macOS 4.4+**，目前对 Stash 按 `ignorableOptions` 丢弃（规则照样拦截，只是时机晚），同样等 Mac 4.4 或版本偏好；SOCKS4 是入站 mixed 端口、个人热点、脚本事件 / GeoIP、traceroute、主题都与导出无关。结论：本轮 `.clash` 不改代码。
 - [ ] **「Clash」App 策略组图标**（1.0.7+ 正式）：2026-11-09 已按更新说明加入 `PolicyGroupIconSupport.drawsIcons`，组名不再带 Emoji（地区组保留国旗）。**待真机确认**图标确实显示；不显示就撤回。
-- [ ] **mihomo 系 `dns.ipv6`**：clash.md 写明默认 false；开 IPv6 时应同时写 `dns: ipv6: true`。
+- [x] **mihomo 系 `dns.ipv6`**：clash.md 写明默认 false；开 IPv6 时应同时写 `dns: ipv6: true`。（已于 `cb7619b` 修复。）
 - [ ] **Stash Tailscale Auth Key 可选**（3.4+ 支持 Web 登录）：改动涉及 CLAUDE.md 第 24 条，先确认。
 - [ ] **mihomo `load-balance` 的 `hash-key`**：导入方案还原时透传。
 
@@ -37,8 +70,16 @@
   - 2026-11-15：FlClash 0.9.4-pre.1 已把内核换成 mihomo 1.19.34（仅预发布，正式版出来再放开 FlClash）。mihomo Alpha 新增 Snell v6 可选 `userkey`（[#3460](https://github.com/MetaCubeX/mihomo/pull/3460)，作为 ClientID 发送，v6 以前拒绝），塔台还没有这个字段；进正式版后评估是否建模，带 `userkey` 的节点在不支持的客户端要跳过计数。
   - 2026-11-18：「Clash」App **1.0.18 正式版**（App Store 2026-11-16）更新说明写明「Core updated to mihomo v1.19.34」，已对 `.clashApple` 放开（白名单 `1...6`；v6 带 HTTP/TLS obfs 或 PSK 不在 12–255 字节时跳过计数，mihomo 1.19.34 `-t` 复验，见 HANDOFF）。其余 mihomo 系客户端仍早于 1.19.34，正式版跟进后逐个加。待真机：Clash 1.0.18 连一台 v6 节点。
   - 2026-11-21：**FlClash 0.9.4 正式版**（发布说明写明 mihomo v1.19.34）和 **Clash Party 2.0.5**（打包脚本拉 mihomo 最新正式版 = 1.19.34，推断）已放开，mihomo 1.19.34 `-t` 复验通过，见 HANDOFF。剩 Verge、ClashMac（27.1.9 未提内核）、Clash Mi（1.0.33 仍是预发布）。待真机：FlClash、Clash Party 各连一台 v6 节点。
-- [ ] Surge 写 Snell v6 时，节点带 `obfs` 仍会写出 `obfs=`（手册：v6 不支持 obfs），应改为跳过并计数。
+- [x] Surge 写 Snell v6 时，节点带 `obfs` 仍会写出 `obfs=`（手册：v6 不支持 obfs），应改为跳过并计数。（已于 `cb7619b` 修复。）
+- [ ] **Surge iOS 6.1.0 / Mac 6.13.0 的 TLS 参数**（2026-12-05 只有 iOS 6.100.0 TestFlight (4049) 和 Mac 6.13.0 Beta (13010)，[手册](https://manual.nssurge.com/policies/vless.html) 已标版本）：
+  - `reality-mldsa65-verify`：对应分享链接 `pqv` / Xray `mldsa65Verify`。塔台目前**完全不解析 `pqv`**，所有客户端都静默丢掉（手册：不写该参数时不校验签名，节点照样能连，所以不是连不上，而是少了一层服务端校验）。正式版后给 `ProxyNode` 建模并写给 Surge；同时评估其他客户端能否表达，不能表达时是丢弃还是跳过计数要先定。Sub-Store 2.44.40 已跟进。
+    - 2026-12-06：Stash iOS TestFlight 1382（[@StashFeed/293](https://t.me/StashFeed/293)）也支持了：VLESS、VMess、Trojan 的 Reality 设置可以填验证公钥，VLESS / Trojan 分享链接带 `pqv` 时会导入。YAML 字段名还没公开，等 stash.wiki 写明、正式版上架后，和 Surge 一起建模。
+  - `client-fingerprint`（`apple-26` / `chromium-155` / `auto` / `none`，分享链接的 uTLS `fp` 会映射过去）：塔台已解析 `fp`，正式版后按手册的映射写给 Surge。注意默认 `auto` 会改变 Surge 的 ClientHello 和 ALPN，无需塔台处理。
+  - `ech-config`：塔台没有 ECH 字段，只在 Shadowrocket JSON VMess（`SubscriptionParser.shadowrocketJSONNode`）里拒绝带 `ech` 的节点；VLESS / Trojan 等分享链接里的 `ech` 参数是否被静默丢掉还没核对，先查清再定。正式版后评估对 Surge 放开，手册写明不能和 REALITY 同用。
+  - Tailscale 段新增 `listen-port`、`magic-dns-short-name`：和 CLAUDE.md 第 24 条一起评估，默认不写也不影响现有导出。
+  - 2026-12-08：iOS TestFlight 4051 / Mac Beta 13020 又给 TrustTunnel 加了 `client-random-prefix=<hex>[/<mask>]`（不能和 `client-random-auth-key` 同用，分享链接两者都有时保留 auth key）。Sub-Store 2.44.43 已跟进。正式版后和上面几项一起评估。
 - [ ] Egern 2.21 的 SRC-IP 规则和 Tailscale 代理：等官方文档公开 YAML 字段；Tailscale 按 CLAUDE.md 第 24 条评估。
+- [x] **Egern 2.22.0 新协议 / 传输**（App Store 2026-12-11）：VMess / VLESS 的 XHTTP（`transport.xhttp`，含 REALITY、HTTP/3、`extra.download_settings` 上下行分离）、VMess / VLESS / Trojan 的 HTTPUpgrade（`http_upgrade` / `http_upgrade_tls`）、VLESS `encryption`、Snell v6（含 `mode`）、Hy2 `bandwidth_up` / `bandwidth_down`。塔台现在都跳过。[egernapp.com/docs/configuration/proxies](https://egernapp.com/docs/configuration/proxies) 2026-12-13 还没写这些字段；字段名只见于 Egern 作者提给 Sub-Store 的 [PR #690](https://github.com/sub-store-org/Sub-Store/pull/690)（2.44.44 合入，2.44.51 起默认输出），按维护流程第 3 步要在兼容文档注明来源并真机验收后再放开。 2026-12-13 已放开 XHTTP、HTTPUpgrade、Encryption、Snell v6（见 HANDOFF「Egern 2.22 放开」），2026-12-13 真机通过（UDP、h3、证书指纹未验）；Hy2 带宽塔台不解析，没做。
 - [ ] Karing 1.2.26：上 App Store 后测 mihomo 写法的 Tailscale 和 MASQUE 方言。
   - 2026-11-26：App Store 已是 **1.2.26.2934**（2026-11-25 上架，更新说明只写 Bug 修复），可以开始真机测试。
 - [ ] Stash TestFlight：`SRC-PORT`、`REJECT-NO-DROP`、StashLink 中继、Tailscale 对等中继。
@@ -57,7 +98,7 @@
 - [ ] Shadowrocket 2.2.94 (3512) 测试版（2026-11-21，@ShadowrocketNews/1680）：VLESS 导出明文分享链接、解析 `encryption` 查询参数，TLS 指纹新增 Chrome155。都在 Shadowrocket 自己的导入 / 分享侧，塔台的 Shadowrocket 导出不用改；正式版上架后复核 `vless://` 带 `encryption=` 的节点在 Shadowrocket 里是否能正常导入。
 - [x] **局域网订阅 Surfboard 别名**（2026-11-22 已按手册过滤节点，见 HANDOFF；2.36.0 真机已验证导入和部分连通，见 HANDOFF；还剩：把 Surfboard 加进 `Scripts/upstream_sources.json`、规则 / 策略组部分按 Surfboard 文档核对、Snell v6 / WireGuard 连通。以下为原记录）（2026-11-22，由 Sub-Store 2.44.23 [b90aab7](https://github.com/sub-store-org/Sub-Store/commit/b90aab7)「Surfboard 支持 VLESS」发现）：`LANSubscriptionFormat.surfboard` 整份复用 Surge 生成器。Surfboard Android **mobile-2.36.0** 正式支持 VLESS（[手册](https://getsurfboard.com/docs/profile-format/proxy/external-proxy/vless)：Surge 写法，RAW / WS / HTTPUpgrade / gRPC / XHTTP、REALITY、Encryption 都有），所以 11-20 Surge 放开 VLESS 后 Surfboard 拿到的 VLESS 行与手册一致；但 2.36.0 以前的 Surfboard 不认 VLESS。另外 Surfboard 手册里 VMess / Trojan 没有 `ws-http-upgrade`、Snell 只到 v4（v5 当 v4，v6 未写），也没有 TrustTunnel、`client-random-auth-key` 等 Surge 专属项，复用 Surge 那一份会把这些行原样给 Surfboard。待评估：给 Surfboard 别名单独过滤（按 Surfboard 手册的白名单跳过并计数），并把 Surfboard（[getsurfboard/manual](https://github.com/getsurfboard/manual) 更新日志）加进 `Scripts/upstream_sources.json`。
 - [ ] Surge 策略组 `category`（5.23 / Mac 6.10 正式）：会改变面板分组展示，和第 26 条的 `groupOrder` 一起评估，先问用户。
-- [ ] 新协议（mieru、sudoku、EasyTier、AmneziaWG 等）：目前解析时跳过，属于新功能。
+- [ ] 新协议（sudoku、EasyTier、AmneziaWG 等；mieru 已于 2026-12-11 做）：目前解析时跳过，属于新功能。
 - 2026-11-18 分拣，确认与导出无关或属于误报、不用做的：QuanX `url-scheme.md` / `sample.conf` 和 sing-box changelog 的哈希变化重抓后与基线一致（GitHub 上两份 QuanX 文件最后一次提交分别是 2022-07 和 2026-04），属于抓取误报；Snell 发布说明页只是侧栏多了一条 FAQ，下载仍是 v6.0.0；Surge 的 profile validation service 是在线服务，按 CLAUDE.md 第 1 条不能拿用户配置去校验；Surge Mac 12900 的 `policy-path` 只读 `[Proxy]`、Tailscale Split DNS、脚本 trailers 都与导出无关。Shadowrocket TF 2.2.94、QuanX TF 1.9.0、Karing 1.2.26.2933（VLESS `extra=null` 兼容只涉及分享链接）、Clash Mi 1.0.33 预发布、hiddify-core 5.9.11、FlClash 0.9.4-pre 只修 bug 或尚未正式发布。Karing TestFlight 页面这次抓取超时。
 
 - 2026-11-21 分拣（除上面的 Snell v6 外都不用改代码）：等正式版的有 QuanX TF 1.9.0 (965+) 支持 Hysteria 2 出站；Surge iOS TF 4041 / Mac 6.13.0 Beta 新增 TLS `client-fingerprint`；Loon TF 3.5.4 Tailscale 入站 / 出口节点；Clash Mi 1.0.33、Hiddify 5.9.15 GitHub 预发布。Sub-Store 2.44.20 给 Surge 加 `client-fingerprint` / `ech-config`、给 Loon 加 Snell v4/v5 和 XHTTP——Loon 正式版仍是 3.5.3，官方文档未写，不跟。TrustTunnel v1.3.1 新增深链 tag `0x0E`（订阅地址）、`0x10`（`tls_profile`），等做 `tt://` 导入时一并处理。Snell 发布说明页仍只是侧栏变化（v6.0.0）。Karing 2934、mihomo Alpha、Hiddify App Store 5.6.0、ClashMac 27.1.9 只修 bug 或界面。
@@ -75,6 +116,10 @@
 - 2026-12-02 分拣（全部来源；都不用改代码）：V2Box 10.2.1 正式版（2026-11-30，Xray-core v26.11.9）新增 MASQUE（含 Cloudflare WARP）和 Hy2 Gecko 混淆。塔台给 V2Box 导出的是规范分享链接（`canonicalLink`），Hy2 原样保留来源的 `obfs` 类型，所以 Gecko 节点不用改就能用；MASQUE 在 V2Box 没有公开的分享链接格式，`supportsKind` 的 `.v2box` 继续不收，等官方写明链接格式再说。等正式版的有：Loon for Mac TF 0.5.0 (1022) 新增 Tailscale 节点（浏览器登录或 Auth Key），iOS 版上架后按 CLAUDE.md 第 24 条评估 `TailnetConfigurationWriter` 的 `.loon` 分支（现在是 nil）；Loon iOS TF 3.5.4 (1022) Host Map 域名别名可指定 DNS，塔台不写；Stash TF 新增 Tailscale 按规则分流、macOS 也支持 `type: smart`，App Store 仍是 5.0.0，同 11-27 那条；Surge iOS TF 6.100.0 (4046/4048) / Mac Beta 6.13.0 (12970) 是 Smart Group 3.0、新 Web 面板、TCP 代理 `ecn`、修 DoH3 和 XHTTP over H3，正式版仍是 iOS 6.0.1 / Mac 6.12.0。Anywhere 2.7 上架，说明只写「新功能和修复」，README 没有新 Scheme。Sub-Store 2.44.36 调整 Loon XHTTP 的 `alpn`，2.44.37 只更新依赖；TUIC（Itsusinn）v2.1.0 只改服务端 Quiche 选项和拥塞控制，协议仍是 v5；v2ray-core 5.57.2 是预发布；sing-box 1.14.7（changelog 页哈希变化即此版）/ 1.15.0-alpha.16、sing-box MT 1.14.9 只写 fixes；Karing 1.2.27.3004、Clash Mi 1.0.34.2000 是预发布；Shadowrocket TF 2.2.94 (3520)、QuanX TF 1.9.0 (973)、「Clash」App TF 1.0.20 只修 bug 或界面；stash.wiki 两份发布说明哈希变了，正文仍停在 iOS 3.4.0 / macOS 4.2.0。Xray 频道里的 uTLS 模拟 Chrome 握手多一个字段的披露是内核问题，塔台只写 `client-fingerprint` 名字，不受影响。mihomo Alpha 重新构建；Hiddify / ClashMac / Sub-Store 频道是宣传。Snell 发布说明页这次返回 429，没查到。
 
 - 2026-12-04 分拣（全部来源）：**QuanX 1.9.0 正式版上架**（App Store 2026-12-03，@QuanXNews/458），新增 Hysteria 2 和 mieru 出站，即 11-21 / 11-23 记下的 TF 功能。官方 [sample.conf](https://github.com/crossutility/Quantumult-X/blob/master/sample.conf) 仍没有 `hysteria2=` / `mieru=` 写法（仓库最后一次提交 2026-06-29），只有 Sub-Store 的第三方实现，按维护流程第 3 步要在兼容文档注明并真机验收后，才能在 `supportsKind` 的 `.quanx` 分支放开 Hysteria 2（含 Gecko 混淆）——**已放开**（见 HANDOFF「QuanX 1.9.0 放开 Hysteria 2」），兼容文档已注明，2026-12-04 真机通过（五种节点连通、端口跳跃生效，UDP 未验）；mieru 仍归上面「新协议」一项。等正式版的有：Surge Mac Beta 6.13.0 (13000) 的 Smart Group 3.0 测速纳入首 MB 传输速度，同 12-02 那条；Loon iOS TF 3.5.4 (1023) 新节点编辑界面、Host Map 一对多映射，Loon for Mac TF 0.5.0 (1023) 重做 Wi-Fi 共享，都与导出无关。Surge 频道的 iOS 27.3 Beta 1 Network Extension 意外停止是系统问题；Shadowrocket TF 2.2.94 (3523) 修 KCP 和策略组失败、「Clash」App TF 1.0.20 (238/239) 改界面和加密代理性能、sing-box MT 1.14.10 只写 fixes；Sub-Store 2.44.38/2.44.39 是 Loon XHTTP `alpn` 调整，属第三方实现；Tailscale v1.106.3 是客户端和服务端版本，塔台只写配置段，不受影响。Hiddify / ClashMac / Sub-Store 频道其余是宣传。
+
+- 2026-12-11 分拣（全部来源）：**Loon 3.5.4 正式版上架**（App Store 2026-12-10，@LoonNews/2084；美区 lookup 当天仍返回 3.5.3，港 / 日 / 新 / 英区已是 3.5.4）。**gRPC 已放开**（见 HANDOFF「Loon 3.5.4 放开 gRPC」），2026-12-11 真机通过：VMess TLS、VLESS REALITY、Trojan TLS、VLESS TLS（sing-box 服务端）、带 authority 的 VLESS、VMess h2c 六个节点都测速通过，Vision gRPC 按预期跳过；未单独验证 authority 被服务端看到、UDP。Trojan h2c 不支持：塔台的 Trojan 一律是 TLS，`security=none` 的 `trojan://` 改为导入时拒绝并计入跳过（见 HANDOFF「明文 Trojan 链接改为拒绝」）。Snell v4/v5、Hy2 Gecko、VLESS XHTTP、VLESS Encryption 已放开（见 HANDOFF「Loon 3.5.4 放开 Snell、Gecko、XHTTP、Encryption」），2026-12-11 真机通过（Snell v5 无混淆；同日第二轮真机补测 Snell v4 + HTTP 混淆、XHTTP / gRPC 上的 Encryption + Vision、mieru TCP 都通过，mieru UDP 节点在 Loon 按预期跳过，gRPC UDP 仍未验）；Tailscale 和 mieru 已做（见 HANDOFF「mieru、Loon Tailscale、Loon `sni`」），Tailscale 待真机确认每次导入写 Auth Key 会不会多注册设备；gRPC 的 `grpc-mode=multi` / `grpc-mux-max-streams` 塔台没有建模，按默认 gun 写。回环功能集体下线（苹果下架风险）：QuanX 1.9.1 删 `reflected_routes`、Loon 删 IP Rewrite、「Clash」App 下个版本删 `tun.loopback-address`、sing-box 1.14.9 App Store 版拒绝 `tun.loopback_address`、sing-box 本体从 App Store 下架，塔台都不写这些字段，不受影响。Anywhere 在美 / 港 / 日 / 新 / 英区 lookup 都无结果，疑似下架，待确认后改来源清单并决定 `anywhere` 目标去留；sing-box MT 各区时有时无。等正式版的有：Surge iOS TF 6.100.0 (4053) WireGuard / Tailscale 段 `peer-passthrough-ports`、(4056) Smart Group 把 Google 系域名当同一站点；Surge Mac Beta 6.13.0 (13050) 同 12-02 那条。Shadowrocket TF 2.2.94 (3533–3536) 只修 DNS / KCP；Clash Mi 1.0.34.2003、TUIC（Itsusinn）v2.2.0、Sub-Store 2.44.49、Karing / FlClash / sing-box 1.15 alpha 预发布、mihomo Alpha 都与导出无关；sing-box changelog 页哈希变化即 1.14.9。
+
+- 2026-12-13 分拣（全部来源）：**Egern 2.22.0 正式版**（App Store 2026-12-11）更新说明写明「Snell v4/v5 nodes with TLS obfs are now refused」，塔台原来会照写 `obfs: tls`——**已改为跳过并计数**（与 Surge 同规则，v4/v5 服务端只有 HTTP 混淆，原本也连不上），新增 `QuanXNewsRegressionTests.testEgernSkipsSnellV4V5WithTLSObfs`；其余新协议记到上面「Egern 2.22.0」一项。Egern 2.22 的 `xtls-rprx-vision-udp443` flow 现在能连，塔台按原值写，不用改。**Stash 5.1.0 正式版**（App Store 2026-12-11）：stash.wiki 已写 `REJECT-NO-DROP` / `REJECT-TINYGIF`，但标注 iOS / Mac 5.1 beta，`.clash` 同一份文件也给 Mac 用，继续换成 `REJECT`（照样拦截）；`proxy-server-nameserver-policy`、Smart 策略组、QUIC ECN 开关、Tailscale 对等中继 / 后量子与导出无关或塔台不写。mihomo v1.19.35 正式版：Snell v6 可选 `userkey`、XHTTP HTTP/2 接收窗口、GOST relay WebSocket，塔台不建模，其余是 bug 修复；「Clash」App TF 1.0.21 (249) 换上 1.19.35，正式版前不动。Surge iOS TF 4058 / 4059、Mac Beta 13080 是 Smart Group 和 Tailscale 上报版本；Shadowrocket TF 3537 修 XHTTP http3；Pharos Pro 1.9.0 TF 新增 SSID 规则（等正式版）；Karing 1.2.27.3013 只改界面；sing-box 1.15.0-beta.1（IKEv2、MASQUE）、Clash Verge 2.6.0-rc、FlClash 0.9.6 预发布、Tailscale v1.106.5、TUIC v2.2.0 都不用改。Anywhere 仍查不到（同 12-11）。
 
 ### 只需写进兼容文档
 

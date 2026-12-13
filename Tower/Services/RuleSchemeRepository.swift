@@ -279,6 +279,7 @@ struct RuleSchemeRepository {
     }
 
     static func sanitizedLines(from content: String) -> [String] {
+        let content = content.hasPrefix("\u{FEFF}") ? String(content.dropFirst()) : content
         let rawLines = content.components(separatedBy: .newlines)
         let isClashProvider = rawLines.contains {
             $0.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("payload:")
@@ -290,9 +291,75 @@ struct RuleSchemeRepository {
         }
 
         var reader = SchemeYAMLReader(content)
-        if let object = try? reader.read() as? [String: Any], let payload = object["payload"] as? [String] { return payload }
-        return rawLines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        if let object = try? reader.read() as? [String: Any], let payload = object["payload"] as? [Any] {
+            // `- 13335` or `- 1.0` parse as numbers; they are still rules.
+            let lines = payload.compactMap { item -> String? in
+                if let text = item as? String { return text }
+                if let number = item as? NSNumber { return number.stringValue }
+                return nil
+            }
+            if lines.count == payload.count { return lines }
+        }
+        // The structured reader gives up on very large lists (its node budget
+        // is 200,000) and on syntax it does not model. Read the payload list
+        // line by line rather than returning the YAML itself: `payload:`,
+        // `- '…'` and comments must never reach an exported rule list.
+        return clashPayloadLines(rawLines)
+    }
 
+    /// The items of the top-level `payload:` block list, one per line.
+    private static func clashPayloadLines(_ rawLines: [String]) -> [String] {
+        var result: [String] = []
+        var inPayload = false
+        for rawLine in rawLines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
+            let indent = rawLine.prefix { $0 == " " || $0 == "\t" }.count
+            if indent == 0, !trimmed.hasPrefix("-") {
+                inPayload = trimmed.hasPrefix("payload:")
+                let inline = trimmed.dropFirst("payload:".count).trimmingCharacters(in: .whitespaces)
+                if inPayload, inline.hasPrefix("[") { inPayload = false }
+                continue
+            }
+            guard inPayload, trimmed.hasPrefix("-") else { continue }
+            var item = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+            if let quote = item.first, quote == "'" || quote == "\"" {
+                guard let close = Self.closingQuoteIndex(in: item, quote: quote) else { continue }
+                let inner = String(item[item.index(after: item.startIndex)..<close])
+                item = quote == "'"
+                    ? inner.replacingOccurrences(of: "''", with: "'")
+                    : ((try? SchemeYAMLReader.doubleQuoted(String(item[...close]))) ?? inner)
+            } else if let comment = item.range(of: " #") {
+                item = item[..<comment.lowerBound].trimmingCharacters(in: .whitespaces)
+            }
+            if !item.isEmpty { result.append(item) }
+        }
+        return result
+    }
+
+    /// Finds the closing quote of a YAML single- or double-quoted scalar,
+    /// stopping before any trailing `# comment` that may itself hold quotes.
+    private static func closingQuoteIndex(in text: String, quote: Character) -> String.Index? {
+        var index = text.index(after: text.startIndex)
+        var escaped = false
+        while index < text.endIndex {
+            let character = text[index]
+            if quote == "'" {
+                if character == "'" {
+                    let next = text.index(after: index)
+                    if next < text.endIndex, text[next] == "'" {
+                        index = text.index(after: next)
+                        continue
+                    }
+                    return index
+                }
+            } else {
+                if character == "\"", !escaped { return index }
+                escaped = character == "\\" && !escaped
+            }
+            index = text.index(after: index)
+        }
+        return nil
     }
 }
 

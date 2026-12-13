@@ -90,14 +90,19 @@ final class SnellTests: XCTestCase {
         XCTAssertTrue(ClientTarget.clashMi.supports(.snell))
         XCTAssertTrue(ClientTarget.singBox.supports(.snell))
         XCTAssertFalse(ClientTarget.karing.supports(.snell))
-        XCTAssertFalse(ClientTarget.loon.supports(.snell))
+        XCTAssertTrue(ClientTarget.loon.supports(.snell))
         XCTAssertFalse(ClientTarget.quanx.supports(.snell))
     }
 
-    func testLoonAndQuanXSkipSnellInsteadOfWritingIt() throws {
+    func testQuanXSkipsSnellAndLoonWritesV4() throws {
         let node = try XCTUnwrap(parser.parseURI(line))
 
-        for target in [ClientTarget.loon, .quanx] {
+        // Loon 3.5.4 (1017) documents Snell v4/v5.
+        let loon = ConfigurationGenerator().generate(nodes: [node], preset: RulePreset.builtIns[0], target: .loon)
+        XCTAssertEqual(loon.supportedNodeCount, 1)
+        XCTAssertTrue(loon.content.contains("= Snell,203.0.113.9,8388,\"secret-key\",version=4,obfs-name=http,obfs-host=cover.example.com"), loon.content)
+
+        for target in [ClientTarget.quanx] {
             let result = ConfigurationGenerator().generate(
                 nodes: [node],
                 preset: RulePreset.builtIns[0],
@@ -391,5 +396,29 @@ final class SnellTests: XCTestCase {
         // and it must survive a round trip back through the importer.
         XCTAssertEqual(parser.parseURI(shared)?.password, "secret-key")
         XCTAssertEqual(parser.parseURI(shared)?.version, 4)
+    }
+}
+
+extension SnellTests {
+    /// Block-style `obfs-opts` used to flatten `mode: http` onto the proxy,
+    /// where it read as Snell v6's `mode` and rejected the node outright.
+    func testBlockObfsOptsIsReadAsObfuscation() throws {
+        let yaml = """
+        proxies:
+          - name: Snell
+            type: snell
+            server: 203.0.113.9
+            port: 8388
+            psk: secret
+            version: 4
+            obfs-opts:
+              mode: http
+              host: cover.example.com
+        """
+        let result = SubscriptionParser().parse(data: Data(yaml.utf8))
+        let node = try XCTUnwrap(result.nodes.first)
+        XCTAssertEqual(result.rejectedLineCount, 0)
+        XCTAssertEqual(node.obfs, "http")
+        XCTAssertEqual(node.obfsParam, "cover.example.com")
     }
 }

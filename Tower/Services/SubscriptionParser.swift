@@ -204,30 +204,54 @@ struct SubscriptionService: SubscriptionFetching {
         guard let disposition = response.value(forHTTPHeaderField: "Content-Disposition") else {
             return nil
         }
-        let pattern = #"filename\*?=(?:UTF-8''|\")?([^\";]+)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-              let match = regex.firstMatch(
-                in: disposition,
-                range: NSRange(disposition.startIndex..., in: disposition)
-              ),
-              let range = Range(match.range(at: 1), in: disposition) else { return nil }
-        let fileName = String(disposition[range]).removingPercentEncoding ?? String(disposition[range])
-        let stem = (fileName as NSString).deletingPathExtension
-        return decodedProfileTitle(stem)
+        // RFC 6266 §4.3: when both are present `filename*` (RFC 5987,
+        // `charset'lang'percent-encoded`) wins — the plain `filename` is the
+        // ASCII fallback for old clients, often a placeholder.
+        let patterns = [
+            #"filename\*\s*=\s*(?:[A-Za-z0-9!#$&+^_`{}~-]*)'[^']*'([^;]+)"#,
+            #"filename\s*=\s*(?:\"([^\"]*)\"|([^;]+))"#
+        ]
+        let range = NSRange(disposition.startIndex..., in: disposition)
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+                  let match = regex.firstMatch(in: disposition, range: range) else { continue }
+            let captured = (1..<match.numberOfRanges).lazy
+                .compactMap { Range(match.range(at: $0), in: disposition) }
+                .first
+                .map { String(disposition[$0]).trimmingCharacters(in: .whitespaces) }
+            guard let captured, !captured.isEmpty else { continue }
+            let fileName = captured.removingPercentEncoding ?? captured
+            if let title = decodedProfileTitle((fileName as NSString).deletingPathExtension, percentDecode: false) {
+                return title
+            }
+        }
+        return nil
     }
 
-    private static func decodedProfileTitle(_ rawValue: String) -> String? {
+    private static func decodedProfileTitle(_ rawValue: String, percentDecode: Bool = true) -> String? {
         let trimmed = rawValue.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\"'"))
         let decoded: String
         if trimmed.lowercased().hasPrefix("base64:"),
-           let data = Data(base64Encoded: String(trimmed.dropFirst("base64:".count))),
+           let data = lenientBase64Data(String(trimmed.dropFirst("base64:".count))),
            let value = String(data: data, encoding: .utf8) {
             decoded = value
         } else {
-            decoded = trimmed.removingPercentEncoding ?? trimmed
+            decoded = percentDecode ? (trimmed.removingPercentEncoding ?? trimmed) : trimmed
         }
         let result = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
         return result.isEmpty ? nil : result
+    }
+
+    /// Panels write the title in URL-safe Base64 and drop the padding as
+    /// often as not; `Data(base64Encoded:)` accepts neither, so the header's
+    /// literal `base64:…` text became the subscription's name.
+    private static func lenientBase64Data(_ value: String) -> Data? {
+        var normalized = value.trimmingCharacters(in: .whitespaces)
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = normalized.count % 4
+        if remainder != 0 { normalized.append(String(repeating: "=", count: 4 - remainder)) }
+        return Data(base64Encoded: normalized)
     }
 }
 
@@ -320,12 +344,58 @@ protocol SubscriptionHTTPDataLoading {
 
 protocol SubscriptionURLSessionLoading {
     func data(for request: URLRequest) async throws -> (Data, URLResponse)
+    /// The body, refused once it passes `maximumBytes`.
+    func data(for request: URLRequest, maximumBytes: Int) async throws -> (Data, URLResponse)
     func finishTasksAndInvalidate()
 }
 
-extension URLSession: SubscriptionURLSessionLoading {}
+extension SubscriptionURLSessionLoading {
+    /// Loaders that cannot stream (test fixtures) check after the fact.
+    func data(for request: URLRequest, maximumBytes: Int) async throws -> (Data, URLResponse) {
+        let (data, response) = try await data(for: request)
+        guard data.count <= maximumBytes else { throw SubscriptionError.badResponse }
+        return (data, response)
+    }
+}
+
+extension URLSession: SubscriptionURLSessionLoading {
+    /// Streams the body so an oversized response is abandoned at the limit
+    /// instead of being held in memory whole first.
+    func data(for request: URLRequest, maximumBytes: Int) async throws -> (Data, URLResponse) {
+        let (bytes, response) = try await bytes(for: request)
+        if response.expectedContentLength > Int64(maximumBytes) {
+            bytes.task.cancel()
+            throw SubscriptionError.badResponse
+        }
+        var data = Data()
+        if response.expectedContentLength > 0 {
+            data.reserveCapacity(min(Int(response.expectedContentLength), 1_048_576))
+        }
+        var chunk = [UInt8]()
+        chunk.reserveCapacity(64 * 1_024)
+        for try await byte in bytes {
+            chunk.append(byte)
+            if chunk.count == 64 * 1_024 {
+                data.append(contentsOf: chunk)
+                chunk.removeAll(keepingCapacity: true)
+                if data.count > maximumBytes {
+                    bytes.task.cancel()
+                    throw SubscriptionError.badResponse
+                }
+            }
+        }
+        data.append(contentsOf: chunk)
+        guard data.count <= maximumBytes else { throw SubscriptionError.badResponse }
+        return (data, response)
+    }
+}
 
 struct SubscriptionHTTPClient: SubscriptionHTTPDataLoading {
+    /// The largest subscription body Tower will hold in memory. Real lists
+    /// run to a few hundred KB; a full Clash profile with inline rules stays
+    /// well under this. Anything bigger is a misbehaving server, and reading
+    /// it whole — possibly several refreshes at once — risks an OOM kill.
+    static let maximumResponseBytes = 16 * 1_024 * 1_024
     private static let gate = SubscriptionRequestGate()
     private let sharedSession: any SubscriptionURLSessionLoading
     private let isolatedSessionFactory: () -> any SubscriptionURLSessionLoading
@@ -390,7 +460,7 @@ struct SubscriptionHTTPClient: SubscriptionHTTPDataLoading {
         }
 
         do {
-            let result = try await session.data(for: request)
+            let result = try await session.data(for: request, maximumBytes: Self.maximumResponseBytes)
             if dnsOverHTTPSURL != nil {
                 session.finishTasksAndInvalidate()
                 dnsResetter()
@@ -520,7 +590,10 @@ struct SubscriptionParser {
             )
         }
 
-        if text.contains("proxies:") {
+        // The same test parseClashYAML starts from. A bare `contains` also
+        // matched a link whose remark read `proxies:…`, and the whole URI list
+        // then went to the YAML reader and came back empty.
+        if text.components(separatedBy: .newlines).contains(where: { isClashSectionHeader($0, key: "proxies") }) {
             let parsed = parseClashYAML(text, sourceID: sourceID)
             let marked = restoringAmbiguousRegionalNames(parsed.nodes)
                 .map(markingSubscriptionMetadata)
@@ -537,12 +610,45 @@ struct SubscriptionParser {
             .components(separatedBy: .newlines)
             .flatMap { line -> [String] in
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.contains(" ") && trimmed.filter({ $0 == ":" }).count > 1 {
-                    return trimmed.components(separatedBy: .whitespaces).filter(containsNodeScheme)
+                guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { return [] }
+                // Some lists put several links on one line. Only split when
+                // the line holds multiple whitespace-separated tokens that
+                // actually start with a node scheme: a comment with URLs, a
+                // single link whose remark has unencoded spaces or a website
+                // URL (`#官网 https://…`), a Snell/MASQUE line, and a spaced
+                // `STATUS=` line all stay intact as one entry.
+                if trimmed.components(separatedBy: "://").count > 2,
+                   !trimmed.hasPrefix(SubscriptionUsage.statusPrefix) {
+                    let tokens = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+                    let schemeTokens = tokens.filter { token in
+                        guard startsWithNodeScheme(token) else { return false }
+                        let lower = token.lowercased()
+                        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+                            guard let components = URLComponents(string: token) else { return false }
+                            return components.port != nil || components.user != nil
+                        }
+                        return true
+                    }
+                    guard schemeTokens.count >= 2, let first = tokens.first, schemeTokens.first == first else {
+                        return [trimmed]
+                    }
+                    // Each node link starts a new entry. A token that is not
+                    // a link continues the previous link's remark when that
+                    // link has one (`ss://…#香港 01 ss://…#日本 02`), so
+                    // neither node swallows the other; otherwise it is stray
+                    // text and dropped, as before.
+                    var entries: [String] = []
+                    for token in tokens {
+                        if schemeTokens.contains(token) {
+                            entries.append(token)
+                        } else if let last = entries.last, last.contains("#") {
+                            entries[entries.count - 1] = last + " " + token
+                        }
+                    }
+                    return entries
                 }
                 return [trimmed]
             }
-            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
 
         var nodes: [ProxyNode] = []
         var rejected = 0
@@ -668,8 +774,13 @@ struct SubscriptionParser {
                 continue
             }
             guard insideProxySection else { continue }
+            // `DIRECT = direct` and friends are Surge's built-in policies, not
+            // proxies Tower failed to read.
+            if isSurgeBuiltinPolicyLine(line) { continue }
 
-            if let node = parseMASQUELine(line, sourceID: sourceID) ?? parseSurgeShadowsocksLine(line, sourceID: sourceID) {
+            if let node = parseMASQUELine(line, sourceID: sourceID)
+                ?? parseSnellLine(line, sourceID: sourceID)
+                ?? parseSurgeShadowsocksLine(line, sourceID: sourceID) {
                 nodes.append(node)
             } else {
                 rejected += 1
@@ -680,6 +791,13 @@ struct SubscriptionParser {
             nodes: nodes,
             rejectedLineCount: nodes.isEmpty ? max(rejected, 1) : rejected
         )
+    }
+
+    private func isSurgeBuiltinPolicyLine(_ line: String) -> Bool {
+        guard let separator = line.firstIndex(of: "=") else { return false }
+        let fields = surgeProxyFields(String(line[line.index(after: separator)...]))
+        guard let type = fields.first?.lowercased() else { return false }
+        return ["direct", "reject", "reject-tinygif", "reject-drop", "reject-no-drop"].contains(type)
     }
 
     /// Only the documented HTTP Basic variant. Unknown semantic parameters
@@ -728,7 +846,8 @@ struct SubscriptionParser {
               fields.count >= 3,
               fields[0].lowercased() == "ss",
               !fields[1].isEmpty,
-              let port = Int(fields[2]) else { return nil }
+              let port = Int(fields[2]),
+              (1...65_535).contains(port) else { return nil }
 
         var options: [String: String] = [:]
         for field in fields.dropFirst(3) {
@@ -809,7 +928,8 @@ struct SubscriptionParser {
     }
 
     func parseURI(_ rawValue: String, sourceID: UUID? = nil) -> ProxyNode? {
-        let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = rawValue.hasPrefix("\u{FEFF}") ? String(rawValue.dropFirst()) : rawValue
+        let value = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowercased = value.lowercased()
         // Snell has no URI form at all. It is shared as the Surge proxy line it
         // is written as, so that line is what Tower accepts.
@@ -817,6 +937,7 @@ struct SubscriptionParser {
         if let snell = parseSnellLine(value, sourceID: sourceID) { return snell }
         if lowercased.hasPrefix("ss://") { return parseShadowsocks(value, sourceID: sourceID) }
         if lowercased.hasPrefix("ssr://") { return parseShadowsocksR(value, sourceID: sourceID) }
+        if lowercased.hasPrefix("mierus://") { return parseMieruURI(value, sourceID: sourceID) }
         if lowercased.hasPrefix("vmess://") { return parseVMess(value, sourceID: sourceID) }
         if lowercased.hasPrefix("vless://") {
             return parseStandardURL(value, kind: .vless, sourceID: sourceID)
@@ -870,7 +991,7 @@ struct SubscriptionParser {
         return ProxyNode(
             sourceID: sourceID,
             kind: .wireguard,
-            name: normalizedName(components.fragment?.removingPercentEncoding, fallback: "WireGuard · \(server)"),
+            name: normalizedName(components.percentEncodedFragment.map(formDecoded), fallback: "WireGuard · \(server)"),
             server: server,
             port: components.port ?? 51_820,
             wireGuardPrivateKey: components.user,
@@ -879,7 +1000,7 @@ struct SubscriptionParser {
             wireGuardIPv4: ipv4,
             wireGuardIPv6: ipv6,
             wireGuardAllowedIPs: csvValues(query["allowedips"] ?? query["allowed-ips"] ?? "0.0.0.0/0,::/0").joined(separator: ","),
-            wireGuardReserved: csvValues(query["reserved"] ?? "").joined(separator: ","),
+            wireGuardReserved: wireGuardReserved(query["reserved"]),
             wireGuardMTU: Int(query["mtu"] ?? ""),
             wireGuardPersistentKeepalive: Int(query["keepalive"] ?? query["persistent-keepalive"] ?? ""),
             wireGuardDNS: csvValues(query["dns"] ?? query["dns-server"] ?? "").joined(separator: ","),
@@ -890,7 +1011,7 @@ struct SubscriptionParser {
     private func parseShadowsocks(_ raw: String, sourceID: UUID?) -> ProxyNode? {
         let fragmentSplit = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
         let name = fragmentSplit.count > 1
-            ? String(fragmentSplit[1]).removingPercentEncoding ?? String(fragmentSplit[1])
+            ? formDecoded(String(fragmentSplit[1]))
             : "Shadowsocks"
         var payload = String(fragmentSplit[0]).replacingOccurrences(of: "ss://", with: "", options: [.anchored, .caseInsensitive])
         var obfsMode: String?
@@ -905,11 +1026,16 @@ struct SubscriptionParser {
         var udpRelayEnabled: Bool?
         if let queryIndex = payload.firstIndex(of: "?") {
             let query = String(payload[payload.index(after: queryIndex)...])
-            let parameters = queryDictionary(query)
+            // Keys are matched case-insensitively: a `Plugin=` link read as
+            // plugin-less imported an obfuscated node as plain SS.
+            let parameters = Dictionary(
+                queryDictionary(query).map { ($0.key.lowercased(), $0.value) },
+                uniquingKeysWith: { _, new in new }
+            )
             udpRelayEnabled = (parameters["udp-relay"] ?? parameters["udp"]).map { boolString($0) }
             // Plugins change the wire protocol. Parse only modelled options;
             // unknown plugins must never turn into an ordinary SS node.
-            if let plugin = queryDictionary(query)["plugin"]?.removingPercentEncoding,
+            if let plugin = parameters["plugin"]?.removingPercentEncoding,
                !plugin.isEmpty {
                 if plugin.lowercased().hasPrefix("shadow-tls;") {
                     guard !boolString(parameters["udp-over-tcp"]),
@@ -940,7 +1066,9 @@ struct SubscriptionParser {
             let encodedAuth = String(payload[..<atIndex])
             auth = decodeBase64String(encodedAuth) ?? encodedAuth.removingPercentEncoding ?? encodedAuth
             endpoint = String(payload[payload.index(after: atIndex)...])
-        } else if let decoded = decodeBase64String(payload), let atIndex = decoded.lastIndex(of: "@") {
+        } else if let decoded = withoutTrailingSlash(payload).lazy.compactMap(decodeBase64String)
+                    .first(where: { $0.contains("@") }),
+                  let atIndex = decoded.lastIndex(of: "@") {
             auth = String(decoded[..<atIndex])
             endpoint = String(decoded[decoded.index(after: atIndex)...])
         } else {
@@ -973,6 +1101,24 @@ struct SubscriptionParser {
             udpRelayEnabled: udpRelayEnabled,
             rawURI: raw
         )
+    }
+
+    /// SIP002 puts a `/` between the authority and the query, and some
+    /// producers leave it on a whole-Base64 link (`ss://BASE64/`). `/` is also
+    /// a Base64 character, so the trimmed form is tried first and the original
+    /// kept as the fallback for a payload that really ends in one.
+    private func withoutTrailingSlash(_ value: String) -> [String] {
+        guard value.hasSuffix("/") else { return [value] }
+        var trimmed = value
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        return [trimmed, value]
+    }
+
+    /// A share-link name: `+` is a space (the airports write it form-style),
+    /// then percent escapes are decoded once, so `%2B` stays a literal `+`.
+    private func formDecoded(_ raw: String) -> String {
+        let spaced = raw.replacingOccurrences(of: "+", with: " ")
+        return spaced.removingPercentEncoding ?? spaced
     }
 
     private func shadowTLSOptions(_ options: [String: String]) -> ShadowTLSOptions? {
@@ -1073,7 +1219,8 @@ struct SubscriptionParser {
 
     private func parseShadowsocksR(_ raw: String, sourceID: UUID?) -> ProxyNode? {
         let encoded = String(raw.dropFirst("ssr://".count))
-        guard let decoded = decodeBase64String(encoded) else { return nil }
+        guard let decoded = withoutTrailingSlash(encoded).lazy.compactMap(decodeBase64String)
+                .first(where: { $0.contains(":") }) else { return nil }
         let sections = decoded.components(separatedBy: "/?")
         // SSR has five colon-delimited fields after the host. Split from the
         // right so a bare or bracketed IPv6 address remains a single field.
@@ -1124,20 +1271,28 @@ struct SubscriptionParser {
         case ("http", _): "h2"
         default: normalizedVMessTransport(network ?? headerType)
         }
+        // v2rayN writes every key, unset ones as "". Kept as "", they export
+        // as `sni=` / `host=` / `path=` instead of being left out.
+        func field(_ key: String) -> String? {
+            guard let value = stringValue(json[key])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !value.isEmpty else { return nil }
+            return value
+        }
         return ProxyNode(
             sourceID: sourceID,
             kind: .vmess,
             name: normalizedName(stringValue(json["ps"]), fallback: server),
-            server: server,
+            server: normalizedHost(server),
             port: port,
-            cipher: stringValue(json["scy"]) ?? "auto",
+            cipher: field("scy") ?? "auto",
             uuid: uuid,
             transport: transport ?? "tcp",
             tls: tlsValue == "tls" || tlsValue == "true",
-            sni: stringValue(json["sni"]),
-            hostHeader: stringValue(json["host"]),
-            path: stringValue(json["path"]),
-            alpn: stringValue(json["alpn"]),
+            sni: field("sni"),
+            hostHeader: field("host"),
+            path: field("path"),
+            alpn: ALPNList.normalized(field("alpn")),
+            fingerprint: field("fp"),
             skipCertificateVerification: boolValue(json["allowInsecure"]),
             alterID: intValue(json["aid"]),
             rawURI: raw
@@ -1216,13 +1371,12 @@ struct SubscriptionParser {
         guard let separator = raw.firstIndex(of: "=") else { return nil }
         let name = String(raw[..<separator]).trimmingCharacters(in: .whitespaces)
         let body = String(raw[raw.index(after: separator)...])
-        let fields = body.components(separatedBy: ",").map {
-            $0.trimmingCharacters(in: .whitespaces)
-        }
+        let fields = surgeProxyFields(body)
         guard !name.isEmpty,
               fields.first?.lowercased() == "snell",
               fields.count >= 3,
-              let port = Int(fields[2]) else { return nil }
+              let port = Int(fields[2]),
+              (1...65_535).contains(port) else { return nil }
 
         let server = normalizedHost(fields[1])
         guard !server.isEmpty else { return nil }
@@ -1313,9 +1467,9 @@ struct SubscriptionParser {
 
         let obfs = query["obfs"]?.removingPercentEncoding
         let transport = normalizedVMessTransport(obfs)
-        let name = query["remarks"]?.removingPercentEncoding
+        let name = query["remarks"].map(formDecoded)
             ?? raw.split(separator: "#", maxSplits: 1).dropFirst().first
-                .map(String.init)?.removingPercentEncoding
+                .map { formDecoded(String($0)) }
 
         return ProxyNode(
             sourceID: sourceID,
@@ -1332,9 +1486,11 @@ struct SubscriptionParser {
                 ? webSocketHost(from: query["obfsparam"] ?? query["host"])
                 : (query["obfsparam"]?.removingPercentEncoding ?? query["host"]?.removingPercentEncoding),
             path: query["path"]?.removingPercentEncoding,
-            skipCertificateVerification: ["1", "true"].contains(
-                query["allowinsecure"]?.lowercased() ?? query["tls-verification"]?.lowercased() ?? ""
-            ),
+            // The two keys mean opposite things: `allowInsecure=1` skips the
+            // check, `tls-verification=1` (Shadowrocket / QuanX) performs it.
+            skipCertificateVerification: query["allowinsecure"].map { ["1", "true"].contains($0.lowercased()) }
+                ?? query["tls-verification"].map { ["0", "false"].contains($0.lowercased()) }
+                ?? false,
             alterID: Int(query["alterid"] ?? ""),
             rawURI: raw
         )
@@ -1395,7 +1551,7 @@ struct SubscriptionParser {
         var body = String(raw.dropFirst("vless://".count))
         let fragmentName: String?
         if let fragment = body.firstIndex(of: "#") {
-            fragmentName = String(body[body.index(after: fragment)...]).removingPercentEncoding
+            fragmentName = formDecoded(String(body[body.index(after: fragment)...]))
             body = String(body[..<fragment])
         } else {
             fragmentName = nil
@@ -1498,7 +1654,8 @@ struct SubscriptionParser {
         let fragment: String?
         let queryText: String?
         if let fragmentIndex = remainder.firstIndex(of: "#") {
-            fragment = String(remainder[remainder.index(after: fragmentIndex)...]).removingPercentEncoding
+            // Left encoded: decodedProxyName decodes it exactly once.
+            fragment = String(remainder[remainder.index(after: fragmentIndex)...])
             let beforeFragment = String(remainder[..<fragmentIndex])
             queryText = beforeFragment.hasPrefix("?") ? String(beforeFragment.dropFirst()) : nil
         } else {
@@ -1507,7 +1664,7 @@ struct SubscriptionParser {
         }
         let rawQuery = queryText.map(queryDictionary) ?? [:]
         let query = Dictionary(rawQuery.map { ($0.key.lowercased(), $0.value) }) { _, new in new }
-        let innerQuery = Dictionary((components.queryItems ?? []).map {
+        let innerQuery = Dictionary((components.percentEncodedQueryItems ?? []).map {
             ($0.name.lowercased(), $0.value ?? "")
         }) { _, new in new }
         let server = normalizedHost(rawHost)
@@ -1517,7 +1674,7 @@ struct SubscriptionParser {
         let name = outerRemarks
             ?? decodedProxyName(fragment, mayBeBase64: false)
             ?? innerRemarks
-            ?? decodedProxyName(components.fragment, mayBeBase64: false)
+            ?? decodedProxyName(components.percentEncodedFragment, mayBeBase64: false)
 
         return ProxyNode(
             sourceID: sourceID,
@@ -1559,9 +1716,14 @@ struct SubscriptionParser {
 
         let query = Dictionary((components.queryItems ?? []).map { ($0.name.lowercased(), $0.value ?? "") }) { _, new in new }
         let fallback = "\(kind.title) · \(server)"
+        // Names are read from the still-encoded link so `+` and `%2B` can be
+        // told apart; queryItems and fragment have already been decoded.
+        let encodedQuery = Dictionary((components.percentEncodedQueryItems ?? []).map {
+            ($0.name.lowercased(), $0.value ?? "")
+        }) { _, new in new }
         let name = normalizedName(
-            decodedProxyName(components.fragment, mayBeBase64: false)
-                ?? proxyNameQueryValue(query),
+            decodedProxyName(components.percentEncodedFragment, mayBeBase64: false)
+                ?? proxyNameQueryValue(encodedQuery),
             fallback: fallback
         )
         let trojanPlugin = kind == .trojan
@@ -1592,7 +1754,14 @@ struct SubscriptionParser {
         // URLComponents and its queryItems have already percent-decoded the
         // userinfo and query values. Decoding again turns a literal `%41` in a
         // secret into `A` and drops a secret ending in a bare `%` (issue #41).
-        let credential = components.user
+        //
+        // Trojan, AnyTLS and both Hysteria versions have a single secret, and
+        // the whole userinfo is it: Hysteria 2's userpass auth is written
+        // `hy2://user:pass@host`. URLComponents splits at the colon, so
+        // reading only `user` imported a node that could never authenticate.
+        let credential = [.trojan, .anytls, .hysteria, .hysteria2].contains(kind)
+            ? components.user.map { user in components.password.map { "\(user):\($0)" } ?? user }
+            : components.user
         // Most TUIC v5 links use `uuid:password@host`, but Shadowrocket-style
         // subscriptions also exist with a bare authority and both credentials
         // in the query. Keep the standard form authoritative and fall back to
@@ -1623,6 +1792,13 @@ struct SubscriptionParser {
             return nil
         }
         if transport == "xhttp", !Self.xhttpExtraIsEmpty(query["extra"]) { return nil }
+        // Trojan is TLS throughout Tower: the manual form requires it, every
+        // writer assumes it, and nodes stored by older builds carry
+        // `tls: false` while being TLS. An explicit `security=none` is a
+        // plaintext server (h2c gRPC, or behind a TLS-terminating proxy);
+        // imported as TLS it looks fine and never connects, so reject it
+        // (CLAUDE.md #12).
+        if kind == .trojan, query["security"]?.lowercased() == "none" { return nil }
 
         return ProxyNode(
             sourceID: sourceID,
@@ -1676,7 +1852,7 @@ struct SubscriptionParser {
                 ?? (carriesReality ? query["fingerprint"] : nil),
             flow: flow,
             skipCertificateVerification: ["1", "true"].contains(
-                query["allowinsecure"] ?? query["insecure"] ?? query["allow_insecure"] ?? ""
+                (query["allowinsecure"] ?? query["insecure"] ?? query["allow_insecure"] ?? "").lowercased()
             ),
             protocolName: kind == .hysteria ? query["protocol"] : nil,
             // Hysteria 1's obfs is a single shared string, not Hysteria 2's
@@ -1710,7 +1886,8 @@ struct SubscriptionParser {
             upMbps: kind == .hysteria ? mbps(query["upmbps"] ?? query["up"]) : nil,
             downMbps: kind == .hysteria ? mbps(query["downmbps"] ?? query["down"]) : nil,
             rawURI: raw,
-            vlessEncryption: kind == .vless ? vlessEncryption(query["encryption"]?.removingPercentEncoding) : nil
+            // Already decoded by queryItems; a second pass corrupts a literal `%`.
+            vlessEncryption: kind == .vless ? vlessEncryption(query["encryption"]) : nil
         )
     }
 
@@ -1804,6 +1981,120 @@ struct SubscriptionParser {
         return node.hasSupportedMASQUEFields ? node : nil
     }
 
+    /// mihomo / Stash `type: mieru` (wiki.metacubex.one/en/config/proxies/mieru,
+    /// stash.wiki/en/proxy-protocols/proxy-types). A value Tower cannot carry
+    /// faithfully rejects the proxy rather than importing a different one.
+    private func parseMieruClash(_ fields: [String: String], sourceID: UUID?) -> ProxyNode? {
+        guard let rawServer = fields["server"], !rawServer.isEmpty else { return nil }
+        let rawPortRange = fields["port-range"]?
+            .trimmingCharacters(in: CharacterSet(charactersIn: " '\""))
+        let portRange = (rawPortRange?.isEmpty == false) ? rawPortRange : nil
+        let rawExplicitPort = fields["port"].flatMap { Int($0) }
+        // mihomo treats `port: 0` alongside `port-range` as Go's zero value.
+        let explicitPort = (rawExplicitPort == 0 && portRange != nil) ? nil : rawExplicitPort
+        // mihomo forbids both; either alone is fine.
+        guard (explicitPort == nil) != (portRange == nil) else { return nil }
+        let port: Int
+        if let explicitPort {
+            guard (1...65535).contains(explicitPort) else { return nil }
+            port = explicitPort
+        } else {
+            guard let range = portRange, let first = Self.mieruPortRangeStart(range) else { return nil }
+            port = first
+        }
+        let udp = fields["udp"].map { boolString($0) }
+        guard let options = Self.mieruOptions(
+            transport: fields["transport"], portRange: portRange,
+            multiplexing: fields["multiplexing"], handshakeMode: fields["handshake-mode"],
+            trafficPattern: fields["traffic-pattern"]
+        ) else { return nil }
+        return mieruNode(name: fields["name"], server: rawServer, port: port,
+                         username: fields["username"], password: fields["password"],
+                         options: options, udp: udp, sourceID: sourceID)
+    }
+
+    /// mieru's simple sharing link (github.com/enfein/mieru docs/client-install.md):
+    /// `mierus://user:pass@server?profile=…&port=…&protocol=…[&multiplexing=…]`.
+    /// `port` and `protocol` pair up by position and may repeat; the server
+    /// listens on all of them, so one binding is enough, TCP first because
+    /// some clients (Loon) only speak TCP. The full `mieru://` link is a
+    /// binary protobuf and is not read.
+    private func parseMieruURI(_ raw: String, sourceID: UUID?) -> ProxyNode? {
+        guard let components = URLComponents(string: raw), let host = components.host, !host.isEmpty else { return nil }
+        let items = components.queryItems ?? []
+        let values: (String) -> [String] = { key in items.filter { $0.name.lowercased() == key }.compactMap(\.value) }
+        let ports = values("port"), protocols = values("protocol").map { $0.uppercased() }
+        guard !ports.isEmpty, ports.count == protocols.count,
+              protocols.allSatisfy(MieruOptions.transports.contains) else { return nil }
+        let index = protocols.firstIndex(of: "TCP") ?? 0
+        let binding = ports[index]
+        let range: String? = binding.contains("-") ? binding : nil
+        guard let port = range.map(Self.mieruPortRangeStart) ?? Int(binding).flatMap({ (1...65535).contains($0) ? $0 : nil }) else {
+            return nil
+        }
+        let single: (String) -> String? = { key in
+            let found = values(key)
+            return found.count <= 1 ? (found.first ?? "") : nil
+        }
+        guard let multiplexing = single("multiplexing"), let handshake = single("handshake-mode"),
+              let pattern = single("traffic-pattern"), let mtu = single("mtu") else { return nil }
+        // MTU only shapes the UDP transport on the client; out of range is malformed.
+        if !mtu.isEmpty, !(Int(mtu).map { (1280...1400).contains($0) } ?? false) { return nil }
+        guard let options = Self.mieruOptions(
+            transport: protocols[index], portRange: range, multiplexing: multiplexing,
+            handshakeMode: handshake, trafficPattern: pattern
+        ) else { return nil }
+        let name = decodedProxyName(components.percentEncodedFragment, mayBeBase64: false) ?? values("profile").first
+        return mieruNode(name: name, server: host, port: port, username: components.user,
+                         password: components.password, options: options, udp: nil, sourceID: sourceID)
+    }
+
+    static func mieruPortRangeStart(_ range: String) -> Int? {
+        let parts = range.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2, let low = Int(parts[0]), let high = Int(parts[1]),
+              1 <= low, low <= high, high <= 65535 else { return nil }
+        return low
+    }
+
+    /// Normalises the optional settings; nil when one has a value outside
+    /// mieru's own vocabulary. `*_DEFAULT` (Stash) means "leave it out".
+    static func mieruOptions(
+        transport: String?, portRange: String?, multiplexing: String?,
+        handshakeMode: String?, trafficPattern: String?
+    ) -> MieruOptions? {
+        func cleaned(_ value: String?) -> String? {
+            let value = (value ?? "").trimmingCharacters(in: CharacterSet(charactersIn: " '\""))
+            return value.isEmpty ? nil : value
+        }
+        let transport = cleaned(transport)?.uppercased() ?? "TCP"
+        guard MieruOptions.transports.contains(transport) else { return nil }
+        var multiplexing = cleaned(multiplexing)?.uppercased()
+        if multiplexing == "MULTIPLEXING_DEFAULT" { multiplexing = nil }
+        if let multiplexing, !MieruOptions.multiplexingLevels.contains(multiplexing) { return nil }
+        var handshake = cleaned(handshakeMode)?.uppercased()
+        if handshake == "HANDSHAKE_DEFAULT" { handshake = nil }
+        if let handshake, !MieruOptions.handshakeModes.contains(handshake) { return nil }
+        let pattern = cleaned(trafficPattern)
+        let base64 = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=-_")
+        if let pattern, !pattern.unicodeScalars.allSatisfy(base64.contains) { return nil }
+        return MieruOptions(transport: transport, portRange: cleaned(portRange),
+                            multiplexing: multiplexing, handshakeMode: handshake, trafficPattern: pattern)
+    }
+
+    private func mieruNode(
+        name: String?, server: String, port: Int, username: String?, password: String?,
+        options: MieruOptions, udp: Bool?, sourceID: UUID?
+    ) -> ProxyNode? {
+        guard let username, !username.isEmpty, let password, !password.isEmpty else { return nil }
+        let host = normalizedHost(server)
+        return ProxyNode(
+            sourceID: sourceID, kind: .mieru,
+            name: normalizedName(name, fallback: "mieru · \(host)"),
+            server: host, port: port, password: password, username: username,
+            udpRelayEnabled: udp, rawURI: "", mieru: options
+        )
+    }
+
     private func parseMASQUEJSON(_ text: String, sourceID: UUID?) -> ParsedContent? {
         guard let data = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
@@ -1860,7 +2151,7 @@ struct SubscriptionParser {
 
     private func parseClashYAML(_ text: String, sourceID: UUID?) -> ParsedContent {
         let lines = text.components(separatedBy: .newlines)
-        guard let start = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "proxies:" }) else {
+        guard let start = lines.firstIndex(where: { isClashSectionHeader($0, key: "proxies") }) else {
             return .init(nodes: [], rejectedLineCount: 1)
         }
 
@@ -1876,7 +2167,12 @@ struct SubscriptionParser {
         var itemIndentation: Int?
         // The key a bare sequence element belongs to, for the same reason.
         var pendingSequenceKey: String?
-        var pluginIndentation: Int?
+        // `plugin-opts:` / `obfs-opts:` / `xhttp-opts:` written as a block.
+        // Their children (including nested `headers:`) are kept under the
+        // parent's name so keys do not collide with top-level fields and
+        // `clashXHTTPOptionsAreExpressible` can validate every option.
+        var nestedBlocks: [(key: String, indentation: Int)] = []
+        let prefixedBlockKeys: Set<String> = ["plugin-opts", "obfs-opts", "xhttp-opts"]
         // A `key: |` block scalar — SSH private keys arrive this way. Without
         // it the key's `-----BEGIN` line read as a list item and the node was
         // torn apart.
@@ -1919,10 +2215,10 @@ struct SubscriptionParser {
                 itemIndentation = indentation
                 if !current.isEmpty { dictionaries.append(current) }
                 current = [:]
-                pluginIndentation = nil
+                nestedBlocks = []
                 inside = true
                 pendingSequenceKey = nil
-                let remainder = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+                let remainder = strippingYAMLComment(trimmed.dropFirst().trimmingCharacters(in: .whitespaces))
                 if remainder.hasPrefix("{") {
                     current.merge(parseInlineYAMLMap(String(remainder))) { _, new in new }
                 } else if let pair = parseYAMLPair(String(remainder)) {
@@ -1930,7 +2226,7 @@ struct SubscriptionParser {
                     if openBlock(pair.0, pair.1, keyIndentation: indentation + 2) { continue }
                     if pair.1.isEmpty {
                         pendingSequenceKey = pair.0
-                        if pair.0 == "plugin-opts" { pluginIndentation = indentation + 2 }
+                        if prefixedBlockKeys.contains(pair.0) { nestedBlocks = [(pair.0, indentation + 2)] }
                     }
                 }
             } else if inside, trimmed.hasPrefix("-") {
@@ -1938,14 +2234,16 @@ struct SubscriptionParser {
                 // `alpn` survives in the one form ProxyNode and the generators
                 // already use.
                 let element = yamlScalar(
-                    String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+                    strippingYAMLComment(String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces))
                 )
                 guard !element.isEmpty else { continue }
                 // A single WireGuard peer begins with `- server: …`; that is a
-                // nested map entry, not a scalar belonging to `peers`.
+                // nested map entry, not a scalar belonging to `peers`. Counted
+                // whatever the key order: `peers:` may come before `type:`,
+                // and a multi-peer proxy that slipped through kept only its
+                // last peer.
                 if let pair = parseYAMLPair(element), !pair.1.isEmpty {
-                    if pair.0 == "server",
-                       current["type"]?.lowercased() == "wireguard" {
+                    if pair.0 == "server" {
                         let peerCount = Int(current["__wireguard-peer-count"] ?? "0") ?? 0
                         current["__wireguard-peer-count"] = String(peerCount + 1)
                     }
@@ -1957,11 +2255,20 @@ struct SubscriptionParser {
                 let existing = current[key] ?? ""
                 current[key] = existing.isEmpty ? element : existing + "," + element
             } else if inside, let pair = parseYAMLPair(trimmed) {
-                if let parent = pluginIndentation, indentation > parent {
-                    current["plugin-opts." + pair.0] = pair.1
+                while let last = nestedBlocks.last, indentation <= last.indentation {
+                    nestedBlocks.removeLast()
+                }
+                if let parent = nestedBlocks.last {
+                    let fullKey = parent.key + "." + pair.0
+                    current[fullKey] = pair.1
+                    if pair.1.isEmpty {
+                        nestedBlocks.append((fullKey, indentation))
+                    }
                     continue
                 }
-                pluginIndentation = pair.0 == "plugin-opts" && pair.1.isEmpty ? indentation : nil
+                if prefixedBlockKeys.contains(pair.0), pair.1.isEmpty {
+                    nestedBlocks = [(pair.0, indentation)]
+                }
                 current[pair.0] = pair.1
                 pendingSequenceKey = pair.1.isEmpty ? pair.0 : nil
                 if openBlock(pair.0, pair.1, keyIndentation: indentation) { pendingSequenceKey = nil }
@@ -1984,6 +2291,11 @@ struct SubscriptionParser {
             }
             if dictionary["type"]?.lowercased() == "masque" {
                 if let node = parseMASQUEClash(dictionary, sourceID: sourceID) { nodes.append(node) }
+                else { rejected += 1 }
+                continue
+            }
+            if dictionary["type"]?.lowercased() == "mieru" {
+                if let node = parseMieruClash(dictionary, sourceID: sourceID) { nodes.append(node) }
                 else { rejected += 1 }
                 continue
             }
@@ -2031,6 +2343,17 @@ struct SubscriptionParser {
             }
             if kind == .trustTunnel,
                (dictionary["username"] ?? "").isEmpty || (dictionary["password"] ?? "").isEmpty {
+                rejected += 1
+                continue
+            }
+            // A server with a `client_random_auth_key` rule refuses clients
+            // without it, so the key is kept; one Tower cannot read is a
+            // rejection, not a node that silently loses it.
+            let trustTunnelAuthKey = (dictionary["client-random-auth-key"] ?? dictionary["client_random_auth_key"])
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                .flatMap { $0.isEmpty ? nil : $0 }
+            if kind == .trustTunnel, let key = trustTunnelAuthKey,
+               !TrustTunnelOptions.isValidClientRandomAuthKey(key) {
                 rejected += 1
                 continue
             }
@@ -2160,8 +2483,12 @@ struct SubscriptionParser {
                 // TLS is part of the Trojan protocol itself. Mihomo therefore
                 // omits the redundant `tls: true` field in valid Trojan nodes;
                 // treating that omission as plaintext breaks every strict
-                // target format derived from this shared model.
-                tls: kind == .trojan || kind == .trustTunnel || pluginTLS || boolString(dictionary["tls"]),
+                // target format derived from this shared model. The QUIC
+                // protocols and AnyTLS are the same — always TLS, never
+                // written — and `type: https` is HTTP over TLS by name. The
+                // share-link reader already sets all of these.
+                tls: [.trojan, .trustTunnel, .hysteria, .hysteria2, .tuic, .anytls].contains(kind)
+                    || type == "https" || hasRealityOptions || pluginTLS || boolString(dictionary["tls"]),
                 sni: dictionary["servername"] ?? dictionary["sni"],
                 hostHeader: sip003Plugin == "v2ray-plugin" ? obfsHost : dictionary["authority"] ?? dictionary["host"],
                 path: pluginPath
@@ -2187,6 +2514,11 @@ struct SubscriptionParser {
                 protocolParam: dictionary["protocol-param"],
                 obfs: obfsMode,
                 obfsParam: sip003Plugin == nil ? obfsHost : nil,
+                // mihomo's AnyTLS session tuning, the same three values the
+                // share link carries.
+                idleSessionCheckInterval: kind == .anytls ? Int(dictionary["idle-session-check-interval"] ?? "") : nil,
+                idleSessionTimeout: kind == .anytls ? Int(dictionary["idle-session-timeout"] ?? "") : nil,
+                minIdleSession: kind == .anytls ? Int(dictionary["min-idle-session"] ?? "") : nil,
                 version: Int(dictionary["version"] ?? ""),
                 congestionControl: dictionary["congestion-controller"]
                     ?? dictionary["congestion_control"],
@@ -2209,7 +2541,7 @@ struct SubscriptionParser {
                     ? csvValues(dictionary["allowed-ips"] ?? "0.0.0.0/0,::/0").joined(separator: ",")
                     : nil,
                 wireGuardReserved: kind == .wireguard
-                    ? csvValues(dictionary["reserved"] ?? "").joined(separator: ",")
+                    ? wireGuardReserved(dictionary["reserved"])
                     : nil,
                 wireGuardMTU: kind == .wireguard ? Int(dictionary["mtu"] ?? "") : nil,
                 wireGuardPersistentKeepalive: kind == .wireguard
@@ -2230,7 +2562,10 @@ struct SubscriptionParser {
                     hostKeys: csvValues(dictionary["host-key"] ?? ""),
                     hostKeyAlgorithms: csvValues(dictionary["host-key-algorithms"] ?? "")
                 ) : nil,
-                trustTunnel: kind == .trustTunnel ? TrustTunnelOptions(quic: boolString(dictionary["quic"])) : nil
+                trustTunnel: kind == .trustTunnel ? TrustTunnelOptions(
+                    quic: boolString(dictionary["quic"]),
+                    clientRandomAuthKey: trustTunnelAuthKey
+                ) : nil
             ))
         }
         return .init(
@@ -2250,7 +2585,7 @@ struct SubscriptionParser {
     private func clashHosts(_ lines: [String]) -> [String: String] {
         guard let start = lines.firstIndex(where: {
             !$0.hasPrefix(" ") && !$0.hasPrefix("\t")
-                && $0.trimmingCharacters(in: .whitespacesAndNewlines) == "hosts:"
+                && isClashSectionHeader($0, key: "hosts")
         }) else { return [:] }
         var table: [String: String] = [:]
         var pendingKey: String?
@@ -2320,6 +2655,7 @@ struct SubscriptionParser {
 
         let kind = dictionary["type"].flatMap { clashKind($0.lowercased()) }
         let usesTLS = boolString(dictionary["tls"])
+            || dictionary["type"]?.lowercased() == "https"
             || [.trojan, .trustTunnel, .hysteria, .hysteria2, .tuic, .anytls, .masque].contains(kind)
         if usesTLS, (dictionary["servername"] ?? "").isEmpty, (dictionary["sni"] ?? "").isEmpty {
             dictionary["sni"] = original
@@ -2392,7 +2728,12 @@ struct SubscriptionParser {
     private func inlineJSONValue(_ value: Any) -> String? {
         if let string = value as? String { return string }
         if value is NSNull { return nil }
-        if let number = value as? NSNumber { return number.stringValue }
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return number.boolValue ? "true" : "false"
+            }
+            return number.stringValue
+        }
         guard JSONSerialization.isValidJSONObject(value),
               let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
               let string = String(data: data, encoding: .utf8) else { return nil }
@@ -2422,7 +2763,7 @@ struct SubscriptionParser {
             "ws-opts", "http-opts", "h2-opts", "http-upgrade-opts", "xhttp-opts"
         ]
         for optionKey in transportOptionKeys {
-            guard let rawOptions = source[optionKey] else { continue }
+            guard let rawOptions = source[optionKey], !rawOptions.isEmpty else { continue }
             let options = parseInlineYAMLMap(rawOptions)
             if result["path"] == nil { result["path"] = options["path"] }
             if result["host"] == nil { result["host"] = options["host"] }
@@ -2432,6 +2773,23 @@ struct SubscriptionParser {
                 result["host"] = headers["host"]
             }
         }
+        // Block-style `xhttp-opts:` keeps prefixed children (`xhttp-opts.*`) so
+        // `clashXHTTPOptionsAreExpressible` can inspect every nested field.
+        if result["path"] == nil, let path = source["xhttp-opts.path"], !path.isEmpty { result["path"] = path }
+        if result["host"] == nil, let host = source["xhttp-opts.host"], !host.isEmpty { result["host"] = host }
+        if result["mode"] == nil, let mode = source["xhttp-opts.mode"], !mode.isEmpty { result["mode"] = mode }
+        if result["host"] == nil {
+            if let host = source["xhttp-opts.headers.host"], !host.isEmpty {
+                result["host"] = host
+            } else if let rawHeaders = source["xhttp-opts.headers"], !rawHeaders.isEmpty {
+                result["host"] = parseInlineYAMLMap(rawHeaders)["host"]
+            }
+        }
+        // Block-style `ws-opts:` / `http-opts:` / `h2-opts:` / `http-upgrade-opts:`
+        // with inline `headers: {Host: …}` lands on top-level `headers`.
+        if result["host"] == nil, let rawHeaders = source["headers"], !rawHeaders.isEmpty {
+            result["host"] = parseInlineYAMLMap(rawHeaders)["host"]
+        }
 
         if let rawGRPC = source["grpc-opts"] {
             let options = parseInlineYAMLMap(rawGRPC)
@@ -2440,10 +2798,11 @@ struct SubscriptionParser {
                     ?? options["service-name"]
             }
         }
-        // HTTP camouflage accepts a list of alternative request paths/Hosts.
-        // ProxyNode represents one request; retain one valid choice, not the
-        // YAML array spelling (which becomes a different HTTP header/path).
-        if normalizedTransport(result["network"]) == "http" {
+        // HTTP camouflage accepts a list of alternative request paths/Hosts,
+        // and mihomo's `h2-opts.host` is a list too. ProxyNode represents one
+        // request; retain one valid choice, not the YAML array spelling
+        // (which becomes a different HTTP header/path).
+        if ["http", "h2"].contains(normalizedTransport(result["network"]) ?? "") {
             result["path"] = clashYAMLScalar(result["path"])
             result["host"] = clashYAMLScalar(result["host"])
         }
@@ -2453,11 +2812,53 @@ struct SubscriptionParser {
     private func parseYAMLPair(_ value: String) -> (String, String)? {
         guard let separator = value.firstIndex(of: ":") else { return nil }
         let key = value[..<separator].trimmingCharacters(in: .whitespacesAndNewlines)
-        let raw = value[value.index(after: separator)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = strippingYAMLComment(
+            value[value.index(after: separator)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        )
         // Unquoted YAML nulls are absent values, not the string "null".
         // Check before unquoting so literal credentials such as 'null' survive.
         guard !key.isEmpty, !["null", "Null", "NULL", "~"].contains(raw) else { return nil }
         return (key.lowercased(), yamlScalar(raw))
+    }
+
+    /// Drops a trailing YAML comment. A `#` starts one only at the beginning
+    /// of the value or after whitespace, and never inside quotes, so
+    /// `password: a#b` and `name: "HK #1"` are untouched. Kept, the comment
+    /// became part of the value: `tls: true # 开启` read as false and the node
+    /// was exported in plaintext.
+    private func strippingYAMLComment(_ raw: String) -> String {
+        guard raw.contains("#") else { return raw }
+        let characters = Array(raw)
+        var quote: Character?
+        var index = 0
+        while index < characters.count {
+            let character = characters[index]
+            if let open = quote {
+                if open == "\"", character == "\\" {
+                    index += 2
+                    continue
+                }
+                if character == open {
+                    // `''` is the escaped quote inside a single-quoted scalar.
+                    if open == "'", index + 1 < characters.count, characters[index + 1] == "'" {
+                        index += 2
+                        continue
+                    }
+                    quote = nil
+                }
+                index += 1
+                continue
+            }
+            let previous: Character? = index > 0 ? characters[index - 1] : nil
+            let atTokenStart = previous.map { $0.isWhitespace || "[{,:".contains($0) } ?? true
+            if character == "\"" || character == "'", atTokenStart {
+                quote = character
+            } else if character == "#", previous.map(\.isWhitespace) ?? true {
+                return String(characters[..<index]).trimmingCharacters(in: .whitespaces)
+            }
+            index += 1
+        }
+        return raw
     }
 
     /// Unwraps a YAML scalar, decoding escapes when the quoting style has them.
@@ -2683,9 +3084,10 @@ struct SubscriptionParser {
         return nil
     }
 
+    /// `value` is the name as written in the link, still percent-encoded.
     private func decodedProxyName(_ value: String?, mayBeBase64: Bool) -> String? {
         guard let value else { return nil }
-        let decoded = value.removingPercentEncoding ?? value
+        let decoded = formDecoded(value)
         let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         guard mayBeBase64,
@@ -2718,14 +3120,25 @@ struct SubscriptionParser {
         return name.isEmpty ? trimmed : name
     }
 
+    private func isClashSectionHeader(_ rawLine: String, key: String) -> Bool {
+        let stripped = strippingYAMLComment(rawLine.trimmingCharacters(in: .whitespacesAndNewlines))
+        return stripped == "\(key):"
+    }
+
+    private static let nodeSchemes = [
+        "ss://", "ssr://", "vmess://", "vless://", "trojan://",
+        "hysteria2://", "hy2://", "hysteria://", "hy://", "tuic://", "wireguard://", "wg://",
+        "anytls://", "socks5://", "socks://", "http://", "https://", "mierus://"
+    ]
+
     private func containsNodeScheme(_ value: String) -> Bool {
         let lowercased = value.lowercased()
-        return [
-            "ss://", "ssr://", "vmess://", "vless://", "trojan://",
-            "hysteria2://", "hy2://", "hysteria://", "tuic://", "wireguard://", "wg://",
-            "anytls://", "socks5://", "socks://", "http://", "https://"
-        ]
-            .contains(where: lowercased.contains)
+        return Self.nodeSchemes.contains(where: lowercased.contains)
+    }
+
+    private func startsWithNodeScheme(_ value: String) -> Bool {
+        let lowercased = value.lowercased()
+        return Self.nodeSchemes.contains(where: lowercased.hasPrefix)
     }
 
     /// Normalises YAML/URI list scalars (`[a, b]`, `a,b`) without touching
@@ -2735,6 +3148,25 @@ struct SubscriptionParser {
             .split(separator: ",", omittingEmptySubsequences: true)
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\"'")) }
             .filter { !$0.isEmpty }
+    }
+
+    /// WireGuard `reserved` as Tower stores it: three comma-separated bytes.
+    /// Cloudflare WARP tools hand out the same three bytes as Base64
+    /// (`reserved=B/r/`), which mihomo and sing-box both accept. Stored
+    /// verbatim it parsed as no bytes at all, so every export dropped it and
+    /// the WARP endpoint refused the handshake.
+    private func wireGuardReserved(_ raw: String?) -> String {
+        let values = csvValues(raw ?? "")
+        // A single token with 3+ characters may be a 3-byte Base64 reserved
+        // value (including all-digit strings like "1234" -> [215, 109, 248]).
+        guard values.count == 1,
+              Int(values[0]) == nil || values[0].count == 4 else { return values.joined(separator: ",") }
+        var base64 = values[0]
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        if base64.count % 4 != 0 { base64.append(String(repeating: "=", count: 4 - base64.count % 4)) }
+        guard let bytes = Data(base64Encoded: base64), bytes.count == 3 else { return values[0] }
+        return bytes.map(String.init).joined(separator: ",")
     }
 
     private func decodeBase64String(_ value: String) -> String? {
@@ -2749,13 +3181,14 @@ struct SubscriptionParser {
         return String(data: data, encoding: .utf8)
     }
 
+    /// Share links encode the name form-style, so `+` is a space there —
+    /// strictly a URI fragment keeps `+` literal, but airports publish
+    /// "🇭🇰+HongKong+01" for the node their own Shadowrocket link spells
+    /// "🇭🇰%20HongKong%2001". That is handled by `formDecoded` on the raw link
+    /// text. YAML, INI and JSON names are already plain text, where `+` is
+    /// part of the name (`Disney+`, `10G+`), so nothing is replaced here.
     private func normalizedName(_ value: String?, fallback: String) -> String {
-        // Share links encode the name form-style, so `+` is a space. Strictly a
-        // URI fragment keeps `+` literal, but every airport writes it the other
-        // way — this one publishes "🇭🇰+HongKong+01" and its own Shadowrocket
-        // link spells the same node "🇭🇰%20HongKong%2001".
-        let spaced = (value ?? "").replacingOccurrences(of: "+", with: " ")
-        let trimmed = spaced.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? fallback : trimmed
     }
 

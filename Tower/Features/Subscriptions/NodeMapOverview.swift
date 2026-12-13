@@ -73,18 +73,16 @@ struct NodeMapOverview<Header: View>: View, Equatable {
 
     var body: some View {
         let revision = presentationTaskID
-        let isCurrent = preparedRevision == revision
         let clusters = presentation.clusters
         let selectedCluster = clusters.first { $0.id == selectedRegionCode }
 
         return VStack(alignment: .leading, spacing: 14) {
             map(clusters: clusters)
                 .id(SubscriptionScrollTarget.regions)
-            regionDetail(
-                clusters: clusters,
-                selectedCluster: selectedCluster,
-                canShowUnavailable: isCurrent && presentation.pendingCount == 0
-            )
+            // No "can't locate nodes" notice under the map: it appeared and
+            // disappeared while countries resolved or a node was ticked, and
+            // its height jumped every card below the map.
+            regionDetail(selectedCluster: selectedCluster)
             .padding(.horizontal, 4)
             .id(SubscriptionScrollTarget.nodes)
             .accessibilityIdentifier("nodes-section")
@@ -332,11 +330,7 @@ struct NodeMapOverview<Header: View>: View, Equatable {
     }
 
     @ViewBuilder
-    private func regionDetail(
-        clusters: [NodeRegionCluster],
-        selectedCluster: NodeRegionCluster?,
-        canShowUnavailable: Bool
-    ) -> some View {
+    private func regionDetail(selectedCluster: NodeRegionCluster?) -> some View {
         if let cluster = selectedCluster {
             // One list whose rows change in place when another country is
             // picked. Keying the list by country made a switch fade the old
@@ -345,20 +339,15 @@ struct NodeMapOverview<Header: View>: View, Equatable {
             SelectedRegionNodes(cluster: cluster) {
                 withAnimation(TowerMotion.disclosure(reduceMotion: reduceMotion)) { selectedRegionCode = nil }
             }
-        } else if !TowerPlatform.isMac && canShowUnavailable && clusters.isEmpty && !nodes.isEmpty {
-            ContentUnavailableView(
-                "还不能定位节点",
-                systemImage: "mappin.slash",
-                description: Text("优先使用手动地区和节点名称；未标注时查询离线 IP 国家库。")
-            )
-            .frame(minHeight: 130)
         }
 
     }
 
     private var presentationTaskID: NodeMapPresentation.Inputs {
+        // The "can't locate nodes" notice was removed; completed-without-result
+        // IP lookups no longer affect map clusters, so don't re-cluster for them.
         NodeMapPresentation.Inputs(nodes: nodes, countryCodes: model.nodeIPCountryCodes,
-                                   completedNodeIDs: model.countryResolutionCompletedNodeIDs)
+                                   completedNodeIDs: [])
     }
 
 }
@@ -765,6 +754,7 @@ private struct NodeRegionLogo: View {
         case .http: .cyan
         case .ssh: .gray
         case .trustTunnel: .purple
+        case .mieru: .yellow
         case .unknown: .secondary
         }
     }

@@ -122,25 +122,30 @@ enum RoutingRuleCapabilities {
         String(option.split(separator: "=", maxSplits: 1).first ?? "").lowercased()
     }
 
-    static func allowedOptions(for target: ClientTarget) -> Set<String> {
-        if surgeTargets.contains(target) { return surgeOptions }
+    static func allowedOptions(for target: ClientTarget, surfboard: Bool = false) -> Set<String> {
+        if surgeTargets.contains(target) {
+            return surfboard ? ["no-resolve"] : surgeOptions
+        }
+        // Only mihomo reads `src` on an IP rule. A remote list referenced
+        // with it anywhere else would match destinations instead, so the
+        // planner inlines it and the per-rule conversion decides.
+        if mihomoTargets.contains(target) { return ["no-resolve", "src"] }
         switch target {
         case .clash: return ["no-resolve", "no-track"]
         case .shadowrocket: return ["no-resolve", "extended-matching", "pre-matching"]
-        case .loon: return ["no-resolve"]
-        default: return ["no-resolve", "src"]
+        default: return ["no-resolve"]
         }
     }
 
-    static func optionsSupported(_ options: [String], target: ClientTarget) -> Bool {
-        let allowed = allowedOptions(for: target)
+    static func optionsSupported(_ options: [String], target: ClientTarget, surfboard: Bool = false) -> Bool {
+        let allowed = allowedOptions(for: target, surfboard: surfboard)
         return options.allSatisfy { allowed.contains(optionKey($0)) }
     }
 
     /// The options in `options` the target will not receive but that can be
     /// dropped without changing what the rule matches.
-    static func droppedOptions(_ options: [String], target: ClientTarget) -> [String] {
-        let allowed = allowedOptions(for: target)
+    static func droppedOptions(_ options: [String], target: ClientTarget, surfboard: Bool = false) -> [String] {
+        let allowed = allowedOptions(for: target, surfboard: surfboard)
         return options.filter {
             let key = optionKey($0)
             return ignorableOptions.contains(key) && !allowed.contains(key)
@@ -157,13 +162,47 @@ enum RoutingRuleCapabilities {
         return collect(condition)
     }
 
-    static func render(_ body: String, policy: String, target: ClientTarget) -> String? {
+    /// Rule types getsurfboard/manual documents under profile-format/rule
+    /// (checked 2026-12-08). Surfboard reads Tower's Surge profile but has
+    /// no IP-ASN, URL-REGEX, DEVICE-NAME, MAC-ADDRESS, HOSTNAME-TYPE or
+    /// CELLULAR-* rule, and its RULE-SET only takes a remote URL.
+    static let surfboard: Set<String> = [
+        "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-WILDCARD", "IP-CIDR", "IP-CIDR6", "GEOIP",
+        "DEST-PORT", "SRC-IP", "SRC-PORT", "IN-PORT", "PROTOCOL", "PROCESS-NAME", "SUBNET", "USER-AGENT",
+        "RULE-SET", "DOMAIN-SET", "AND", "OR", "NOT"
+    ]
+    static let surfboardProtocols: Set<String> = ["HTTP", "HTTPS", "TCP", "UDP", "QUIC"]
+    static let surfboardSubnetKinds: Set<String> = ["SSID", "BSSID", "ROUTER", "TYPE", "MCCMNC"]
+
+    /// Whether a condition already converted for Surge stays within what
+    /// Surfboard documents, children included.
+    static func surfboardAccepts(_ condition: RoutingRuleSyntax.Condition) -> Bool {
+        guard surfboard.contains(condition.type) else { return false }
+        if let children = condition.children { return children.allSatisfy(surfboardAccepts) }
+        let value = RoutingRuleSyntax.unquote(condition.value)
+        switch condition.type {
+        case "PROTOCOL": return surfboardProtocols.contains(value.uppercased())
+        case "SUBNET":
+            let kind = value.split(separator: ":", maxSplits: 1).first.map { String($0).uppercased() } ?? ""
+            return value.contains(":") && surfboardSubnetKinds.contains(kind)
+        case "RULE-SET", "DOMAIN-SET":
+            return URL(string: value).map { ["https", "http"].contains($0.scheme ?? "") } ?? false
+        default: return true
+        }
+    }
+
+    /// IP rules a client resolves a hostname for unless told not to.
+    /// CLAUDE.md #25: Tower adds `no-resolve` to them on every client; the
+    /// one exception (mihomo's terminal GEOIP) is undone by the generator.
+    static let autoNoResolveTypes: Set<String> = ["GEOIP", "IP-CIDR", "IP-CIDR6", "IP-ASN"]
+
+    static func render(_ body: String, policy: String, target: ClientTarget, surfboard: Bool = false) -> String? {
         guard let parsed = RoutingRuleSyntax.condition(body),
-              let condition = convert(parsed, target: target) else { return nil }
+              let condition = convert(parsed, target: target, surfboard: surfboard) else { return nil }
+        if surfboard, surgeTargets.contains(target), !surfboardAccepts(condition) { return nil }
         var options = condition.options
-        // Preserve Tower's existing no-resolve protection on ordinary IP rules.
-        if !options.contains("no-resolve"), !options.contains("src"),
-           condition.type == "GEOIP" || (surgeTargets.contains(target) && ["IP-CIDR", "IP-CIDR6", "IP-ASN"].contains(condition.type)) {
+        let optionKeys = Set(options.map(optionKey))
+        if !optionKeys.contains("no-resolve"), !optionKeys.contains("src"), autoNoResolveTypes.contains(condition.type) {
             options.append("no-resolve")
         }
         var matcher = condition
@@ -171,7 +210,7 @@ enum RoutingRuleCapabilities {
         return ([matcher.body, policy] + options).joined(separator: ",")
     }
 
-    static func convert(_ original: RoutingRuleSyntax.Condition, target: ClientTarget, depth: Int = 0) -> RoutingRuleSyntax.Condition? {
+    static func convert(_ original: RoutingRuleSyntax.Condition, target: ClientTarget, depth: Int = 0, surfboard: Bool = false) -> RoutingRuleSyntax.Condition? {
         let isMihomo = mihomoTargets.contains(target)
         let isSurge = surgeTargets.contains(target)
         let isStash = target == .clash
@@ -179,14 +218,14 @@ enum RoutingRuleCapabilities {
         let isShadowrocket = target == .shadowrocket
         guard isMihomo || isSurge || isStash || isLoon || isShadowrocket else { return nil }
         var result = original
-        let dropped = droppedOptions(result.options, target: target)
+        let dropped = droppedOptions(result.options, target: target, surfboard: surfboard)
         result.options.removeAll { dropped.contains($0) }
         if let children = original.children {
             guard !isSurge || depth < 10 else { return nil }
-            let converted = children.compactMap { convert($0, target: target, depth: depth + 1) }
+            let converted = children.compactMap { convert($0, target: target, depth: depth + 1, surfboard: surfboard) }
             guard converted.count == children.count else { return nil }
             result.children = converted
-            guard optionsSupported(result.options, target: target) else { return nil }
+            guard optionsSupported(result.options, target: target, surfboard: surfboard) else { return nil }
             return result
         }
         if result.type == "IP6-CIDR" { result.type = "IP-CIDR6" }
@@ -216,7 +255,7 @@ enum RoutingRuleCapabilities {
             guard stash.contains(result.type) else { return nil }
         } else if isLoon || isShadowrocket {
             // Neither client has a source-address form of an IP rule.
-            guard !result.options.contains("src") else { return nil }
+            guard !result.options.contains(where: { optionKey($0) == "src" }) else { return nil }
             switch result.type {
             // `*.example.com` matches every subdomain but not example.com
             // itself, so it stays a suffix rule minus the apex (logical
@@ -251,10 +290,10 @@ enum RoutingRuleCapabilities {
             }
             guard (isLoon ? loon : shadowrocket).contains(result.type) else { return nil }
         } else {
-            if result.options.contains("src") {
+            if result.options.contains(where: { optionKey($0) == "src" }) {
                 guard ["IP-CIDR", "IP-CIDR6"].contains(result.type) else { return nil }
                 result.type = "SRC-IP"
-                result.options.removeAll { ["src", "no-resolve"].contains($0) }
+                result.options.removeAll { ["src", "no-resolve"].contains(optionKey($0)) }
             }
             switch result.type {
             case "DST-PORT": result.type = "DEST-PORT"
@@ -275,7 +314,7 @@ enum RoutingRuleCapabilities {
             let remote = URL(string: value).map { ["https", "http"].contains($0.scheme ?? "") } ?? false
             guard isSurge && (builtin || remote) else { return nil }
         }
-        guard optionsSupported(result.options, target: target) else { return nil }
+        guard optionsSupported(result.options, target: target, surfboard: surfboard) else { return nil }
         if ["DST-PORT", "DEST-PORT", "SRC-PORT", "IN-PORT"].contains(result.type) {
             guard let ranges = portRanges(value) else { return nil }
             if isSurge || isLoon || isShadowrocket, ranges.count > 1 {
@@ -418,7 +457,7 @@ extension RoutingRuleCapabilities {
     }
 
     private static func singBoxCondition(_ condition: RoutingRuleSyntax.Condition, localRuleSets: Bool) -> [String: Any]? {
-        guard condition.options.allSatisfy({ ["src", "no-resolve"].contains($0) || ignorableOptions.contains(optionKey($0)) }) else { return nil }
+        guard condition.options.allSatisfy({ ["src", "no-resolve"].contains(optionKey($0)) || ignorableOptions.contains(optionKey($0)) }) else { return nil }
         if let children = condition.children {
             let mapped = children.compactMap { singBoxCondition($0, localRuleSets: localRuleSets) }
             guard mapped.count == children.count else { return nil }
@@ -427,6 +466,7 @@ extension RoutingRuleCapabilities {
             return rule
         }
         let value = RoutingRuleSyntax.unquote(condition.value)
+        let hasSrc = condition.options.contains { optionKey($0) == "src" }
         switch condition.type {
         case "DOMAIN": return ["domain": [value]]
         case "DOMAIN-SUFFIX": return ["domain_suffix": [value]]
@@ -436,14 +476,14 @@ extension RoutingRuleCapabilities {
             let regex = NSRegularExpression.escapedPattern(for: value).replacingOccurrences(of: "\\*", with: ".*").replacingOccurrences(of: "\\?", with: ".")
             return ["domain_regex": ["(?i)^" + regex + "$"]]
         case "IP-CIDR", "IP-CIDR6", "IP6-CIDR":
-            return [condition.options.contains("src") ? "source_ip_cidr" : "ip_cidr": [value]]
+            return [hasSrc ? "source_ip_cidr" : "ip_cidr": [value]]
         case "SRC-IP", "SRC-IP-CIDR": return ["source_ip_cidr": [value]]
         case "GEOIP":
             // sing-box 1.12 removed its GeoIP database. LAN is Surge's and
             // mihomo's name for the private ranges; a country is spelled out
             // from the offline database the app already ships. `src` matches
             // the connection's source, not its destination.
-            let source = condition.options.contains("src")
+            let source = hasSrc
             if ["LAN", "PRIVATE"].contains(value.uppercased()) {
                 return [source ? "source_ip_is_private" : "ip_is_private": true]
             }
@@ -459,7 +499,7 @@ extension RoutingRuleCapabilities {
             let cidrs = IPASNDatabase.cidrs(forASN: asn)
             guard !cidrs.isEmpty else { return nil }
             return singBoxAddressCondition(cidrs, ruleSet: localASNPrefix + String(asn),
-                                           source: condition.options.contains("src"), localRuleSets: localRuleSets)
+                                           source: hasSrc, localRuleSets: localRuleSets)
         case "NETWORK":
             guard ["tcp", "udp"].contains(value.lowercased()) else { return nil }
             return ["network": [value.lowercased()]]
