@@ -1,5 +1,83 @@
 # 当前交接
 
+## 端口跳跃范围越界不再让整份配置失效（2026-12-27），未发布
+
+- 来源：2026-12-27 跑 `Scripts/check_upstream_updates.py`，「Clash」TF 1.0.23 (273) 写明「端口范围写超过 65535 的，现在整份配置会用不了」。对应 mihomo 1.19.36 的 [#3567](https://github.com/MetaCubeX/mihomo/pull/3567)：以前越界的数字被截断，现在报错。
+- 问题：Hysteria 2 / TUIC 节点的端口跳跃（`mport` / `ports`）原样写出。本机 `-t` 实测 Hysteria 2 的 `20000-70000`：mihomo 1.19.31 通过，1.19.36 报 `invalid range`；sing-box 1.14 也拒绝。`20000-`、`abc` 这类残缺写法在 mihomo 1.19.31 上就已经失败。TUIC 的 `ports` mihomo 不校验，两个版本都通过。
+- 改动：`ConfigurationGenerator.portHoppingRanges` 丢掉不是端口、不是 65535 以内范围的条目，其余条目照写；全部无效时不写端口跳跃，节点仍连主端口。所有客户端走同一入口。重建的分享链接仍保留原值。
+- 测试：新增 `ProtocolAuditTests.testInvalidPortHoppingEntriesAreDroppedForEveryClient`；相关 10 个测试类 XCTest 240 项通过。用 `LocalCompatibilityCorpusTests` 导出含越界、残缺、正常三种节点的配置（不引用规则集）：mihomo 系 8 个目标经 mihomo 1.19.36 `-t`、sing-box MT / Hiddify 经本机 `sing-box check` 都通过。完整 TowerTests：XCTest 1625 项（9 跳过）、Swift Testing 109 项通过。已覆盖安装真机并启动，没有连真实节点。
+
+## 1.0.34（88）TestFlight 与 Mac 直接分发（2026-12-25）
+
+- 内容：Shadowrocket 放开 VLESS Encryption、缺 Host 的节点按 SNI 补 Host、没有公钥的 REALITY 链接拒绝导入与 VMess REALITY 保留公钥（见下面三节），更新日志 `docs/releases/1.0.34.md`。App Store 上架的仍是 1.0.33，只递增构建号。
+- ACL4SSR 更新到上游 `5ff7653`（塔台引用的规则内容不变，只有固定的提交号和 NOTICE 变化）：产物独立发布于 `66d2c2a`，清单绑定该提交（mihomo 1.19.31 / sing-box 1.14.2），`--check-latest` / `--verify-published` 回读 207 个文件通过。
+- 发布：提交 `1bb3c07`。完整 TowerTests：XCTest 1624 项（9 跳过）、Swift Testing 109 项通过；`release_testflight_test.sh`、`check_localization.sh` 通过。本机 asc 归档两端，核对 `com.jzb.tower` 1.0.34（88），Mac 为 arm64 / x86_64；上传处理均为 VALID，已加入外部组「测试」并提交 Beta 审核（iOS 已通过，外部可测；Mac 仍在等待审核）。私有归档与日志在 `~/Builds/Tower-1.0.34-88/`。
+- Mac 直接分发：同一 Mac 归档 Developer ID 导出并公证，`stapler validate`、严格签名、Gatekeeper、双架构与 DMG 挂载复核通过。GitHub [v1.0.34-88](https://github.com/pengchujin/tower/releases/tag/v1.0.34-88)（tag 指向 `1bb3c07`）已公开并设为 Latest，回下载 SHA-256 一致：`17af576ac65f69051999faae3b8e49604b5b9bd20605bf4f74fa0be8be11824d`。
+- README 下载入口改为 v1.0.34-88；Homebrew cask 更新为 1.0.34,88（tap `a029b30`），`brew audit` 通过，`brew style` 只报保留的 `depends_on` 三元式；本机 `brew upgrade --cask` 后严格签名、Gatekeeper 通过、保留隔离标记，`open` 启动后进程常驻。从 Finder 打开、主界面可交互尚未人工确认。
+
+## 没有公钥的 REALITY 链接改为拒绝，VMess REALITY 不再丢公钥（2026-12-25），已随 88 发布
+
+- 问题：VMess JSON 链接写 `tls: "reality"` 时按明文导入；`security=reality` 但没有 `pbk` 的 VLESS / Trojan 链接按普通 TLS 导入；导出 / 分享 VMess REALITY 节点（来自 Clash 订阅或手动填写）时写成 `tls: "tls"`，公钥丢掉。三种都是看起来正常但连不上（CLAUDE.md 第 12 条）。
+- 依据：v2rayN 的 `VmessFmt` 把 `StreamSecurity` 原样写进 `tls`，而 `VmessQRCode` 没有公钥字段，所以 v2rayN 导出的 VMess REALITY 链接一定缺公钥。带公钥的写法是 [Xray 分享链接标准](https://github.com/XTLS/Xray-core/discussions/716) 的 `vmess://uuid@host:port?security=reality&pbk=…`，Sub-Store 也这样输出；hiddify/ray2sing 两种都读（JSON 里另认 `pbk`）。
+- 导入：链接声明 REALITY 但没有公钥的一律拒绝并计入跳过数（VMess 三种写法、VLESS 两种写法、Trojan 等标准链接）；VMess JSON 和 Shadowrocket 写法带 `pbk` / `sid` 时照读。新增读取标准写法的 `vmess://uuid@host:port?…`（以前一律跳过）；更老的 `vmess://ws+tls:uuid-0@host` 仍拒绝。
+- 导出：VMess REALITY 的分享链接改用标准写法。Shadowrocket「仅节点」含这种节点时整份改用 YAML（`reality-opts`）；V2Box 没有公开依据，跳过并计数。
+- 测试：`RealityTests` 新增三项（含全部目标客户端「要么带公钥、要么跳过」）；51 个相关测试类 XCTest 767 项（5 跳过）、Swift Testing 27 项通过。完整 TowerTests：XCTest 1624 项（9 跳过）、Swift Testing 109 项通过。未连真实 VMess REALITY 服务端。已覆盖安装真机并启动。以前手动粘贴、已存成明文的本地节点不会自动改正，要删掉重新导入；订阅节点刷新后生效。
+
+## 缺 Host 的节点按 SNI 补 Host（2026-12-25），已随 88 发布
+
+- 来源：2026-12-25 跑 `Scripts/check_upstream_updates.py`，Egern TF 2.23.0 (807) 写明「WebSocket 节点的链接未写 Host 时改用 SNI 作为 Host（常见于优选 IP 的节点）」。塔台的 `ProxyNode.exportableTransportHost` 原来只给 VLESS + ws 补。
+- 依据：Xray（`websocket/dialer.go`、`httpupgrade/dialer.go`）和 sing-box 的顺序都是 Host → SNI → 服务器地址；mihomo 的 VMess / VLESS 直接用服务器地址。本机回环实测（Xray 26.3.27 服务端校验 `host`，mihomo 1.19.31 客户端）：不写 Host 时 VMess ws、VMess / VLESS HTTPUpgrade、VLESS ws 连不上，写了都通；Trojan 两种都通（mihomo 的 Trojan 自己会用 SNI）。
+- 改动：补 Host 的范围扩到 VMess / VLESS / Trojan 的 ws 和 HTTPUpgrade，条件不变（服务器是 IP、开 TLS、SNI 是域名、不是 REALITY、没写 Host）。Loon 的 Trojan 和 sing-box 的 HTTPUpgrade 改走同一个入口。分享链接同样补上。
+- 服务器是域名（优选域名）时，用户决定**只给分享链接来的节点补**：分享链接按 Xray 的规则理解，Clash 订阅是按 mihomo 写的（缺 Host 就用服务器域名）。来源看 `ProxyNode.rawURI` 是不是 `vless://` / `vmess://` / `trojan://`，已导入的节点不用重新导入。手动填写的节点保存时会生成分享链接，按分享链接算；编辑从 Clash 导入的节点保留 `clash://local/` 占位，不会因为改名就换规则。分享这类节点时仍给出机场原链接，不重建，免得丢掉塔台不建模的参数。
+- 测试：`VLESSWebSocketHostTests` 新增五种组合 × 全部目标客户端；另有域名服务器（分享链接补、Clash 不补、编辑后不变）两组；80 个相关测试类 XCTest 1184 项（7 跳过）、Swift Testing 86 项通过。已覆盖安装真机并启动，真机还没连过这类节点。
+
+## Shadowrocket 放开 VLESS Encryption（2026-12-23），已随 88 发布
+
+- 来源：2026-12-23 跑 `Scripts/check_upstream_updates.py`，Shadowrocket 2.2.94 正式版（App Store 2026-12-22）触发 TODO 里的复核项。塔台原来导出到 Shadowrocket 时跳过所有带 VLESS Encryption 的节点。
+- 依据（@ShadowrocketNews）：2.2.78 支持 VLESS 后量子加密（[1292](https://t.me/ShadowrocketNews/1292)），2.2.81 解析 Clash YAML 的 `encryption`（[1399](https://t.me/ShadowrocketNews/1399)），2.2.83 修正与 TLS 同用（[1477](https://t.me/ShadowrocketNews/1477)），2.2.94 解析分享链接的 `encryption=`（[1680](https://t.me/ShadowrocketNews/1680)）。
+- 改动：`ConfigurationGenerator` 的 VLESS Encryption 白名单加入 `.shadowrocket`，形状按 `surgeAcceptsVLESSEncryption` 校验，不认识的方法仍跳过计数。完整配置（Clash YAML）写 `encryption:`，「仅节点」（分享链接）写 `encryption=`，后者需要 Shadowrocket 2.2.94。
+- 测试：新增 `ProtocolAuditTests.testShadowrocketKeepsVLESSEncryptionInProfileAndNodeList`；引用 Shadowrocket 或 VLESS Encryption 的测试类 XCTest 739 项（5 跳过）、Swift Testing 52 项通过。服务端自测（本机 Xray 26.3.27 服务端、mihomo 1.19.31 客户端）：RAW、REALITY + Vision、TLS + Vision、WS、XHTTP REALITY + Vision、ML-KEM 密钥 `random` / `1rtt` 六个节点都连通。已覆盖安装真机。真机（2026-12-23，Shadowrocket）：首页节点订阅导入后六个节点测速 78–119 ms，本机 Xray 日志有手机的 6 次成功连接、无握手失败；未知加密方法的 S7 按预期跳过。「全局路由」为「代理」时实际上网走 S1（RAW），日志有 TCP 和 UDP 连接。完整配置（Clash YAML）也通过：切回「配置」并重连后，日志出现策略组自动测速的 6 次 `generate_204` 连接，Google 走 S1，无握手失败。完整 TowerTests：XCTest 1621 项（9 跳过）、Swift Testing 106 项通过。
+
+## 1.0.34（87）TestFlight 与 Mac 直接分发（2026-12-19）
+
+- 内容：Punycode 服务器地址修复、Surge iOS 6.1 写 `client-fingerprint`、Surfboard 放开 Snell v6（见下面三节），更新日志 `docs/releases/1.0.34.md`。App Store 上架的是 1.0.33，1.0.34 只递增构建号。
+- ACL4SSR 更新到上游 `01a41f9`（规则内容与 `ecd741b` 相同，只有固定的提交号和 NOTICE 变化）：产物独立发布于 `e1a244e`，清单绑定该提交（本机 mihomo 1.19.31 / sing-box 1.14.2），第二次生成产物无变化，`--check-latest` / `--verify-published` 回读 207 个文件通过。
+- 发布：提交 `5cb5860`。完整 TowerTests：XCTest 1620 项（9 跳过）、Swift Testing 106 项通过；`release_testflight_test.sh` 通过。本机 asc 归档两端，核对 `com.jzb.tower` 1.0.34（87），Mac 为 arm64 / x86_64；云签名导出、上传处理均为 VALID，已加入外部组「测试」并提交 Beta 审核（审核结果待回读）。私有归档与日志在 `~/Builds/Tower-1.0.34-87/`。
+- Mac 直接分发：同一 Mac 归档 Developer ID 导出并公证，`stapler validate`、严格签名、Gatekeeper（Notarized Developer ID）、双架构与 DMG 挂载复核通过。GitHub [v1.0.34-87](https://github.com/pengchujin/tower/releases/tag/v1.0.34-87)（tag 指向 `5cb5860`）已公开并设为 Latest，回下载 SHA-256 一致：`8d2899880b97f286546101283ac7da27635f759408adbceb467858d8b97683c8`。
+- README 下载入口改为 v1.0.34-87；Homebrew cask 更新为 1.0.34,87（tap `4a407d7`），`brew audit` 通过，`brew style` 只报保留的 `depends_on` 三元式；本机 `brew upgrade --cask` 后 1.0.34（87）严格签名、Gatekeeper 通过、保留隔离标记，`open` 启动后进程常驻、无 syspolicyd 拦截；从 Finder 打开、主界面可交互尚未人工确认。
+
+## 未发布：分享链接的 Punycode 服务器地址被解码成中文（2026-12-19）
+
+- 反馈：TestFlight 1.0.34 (84) 匿名截屏反馈（2026-12-17）。VLESS 节点服务器是 `downloadcfpro.xn--ghq880n3na965a.com`，导出到 Surge 变成 `downloadcfpro.高速下载.com`，Surge 解析不了，整行丢掉、节点不显示；`sni` 和 `ws-headers` 里的域名没变。
+- 原因：新系统上 `URLComponents.host` 会把 Punycode 解码成 Unicode，`encodedHost` 才保留原样。所有走 `URLComponents` 的分享链接（VLESS、VMess、Trojan、SS、Hysteria 2、TUIC、SOCKS、HTTP、WireGuard、mieru、`parseEndpoint`）都受影响；`sni`、`host` 这些查询参数不受影响。
+- 修法：`SubscriptionParser.serverHost(of:)` 统一取服务器地址：优先 `encodedHost`；地址是百分号编码时先解码再转成 Punycode。所以 Unicode 写法的地址也会变成 ASCII，IP / IPv6 不变。`ProxyNode.normalizedSNI` 把 URL 形式的 SNI 缩成 host 时同样保留 Punycode。
+- 已经保存的订阅节点要刷新一次订阅才会变回 Punycode；手动添加、已经存成中文地址的节点不会自动改。
+- 测试：新增 `PunycodeHostTests`（5 项）；调用解析器的 63 个测试类全部通过。2026-12-19 真机通过：Surge iOS 导入 Punycode / 中文地址的 VLESS、Trojan 共 3 个节点全部显示。
+
+## 未发布：Surge iOS 6.1 写 `client-fingerprint`、Surfboard 放开 Snell v6（2026-12-19）
+
+- 来源：2026-12-19 跑 `Scripts/check_upstream_updates.py`。Surge iOS 6.1.0 于 2026-12-15 上架 App Store，更新说明写明「client-fingerprint: TLS proxies can present the ClientHello of Safari or Chrome」。
+- `ConfigurationGenerator.writesSurgeClientFingerprint` 从只放 `surgeMac` 改为 `surge` 和 `surgeMac` 都写，映射和适用范围不变（见下一节）；Surfboard 方言仍不写。还在用 Surge iOS 6.0.x 的设备会遇到不认识的参数，需要先升级 Surge。
+- Surfboard：[getsurfboard/manual snell.md](https://github.com/getsurfboard/manual/blob/main/docs/profile-format/proxy/external-proxy/snell.md) 2026-12-10 起写明支持 Snell 1–6（Sub-Store 2.44.53 跟进时发现）。`surfboardAccepts` 放开 v6，额外要求 PSK 12–255 字节（手册原文）；v6 带 obfs、v4 / v5 带 TLS obfs 已由 Surge 规则跳过。塔台只导入默认 `mode` 的 v6，所以不写 `mode`。Surfboard 更新日志没写哪个版本开始支持 v6，tv-1.2.0 只提到 Snell v4，TV 端是否支持 v6 未确认。
+- 测试：`SurgeClientFingerprintTests` 改为两个 Surge 目标都写，`SurgeVLESSTests.testRealityVisionLine` 加上指纹，`SurfboardExportTests` 把 v6 移到保留、新增短 PSK 的 v6 跳过。引用 Surge / Surge Mac / Surfboard 的 66 个测试类全部通过。未验：Surge iOS 6.1 真机导入连通，Surfboard 真机连一台 Snell v6。
+
+## 未发布：Surge Mac 6.13 写 `client-fingerprint`（2026-12-16）
+
+- 依据：Surge 手册 [policies/tls.html](https://manual.nssurge.com/policies/tls.html) 标 `client-fingerprint` 为 iOS 6.1.0+ / Mac 6.13.0+；Surge Mac 6.13.0 正式版 2026-12-14 上 Sparkle，Surge iOS 正式版仍是 6.0.x，所以只有 `surgeMac` 目标写，`surge`（iOS）、Surfboard、Shadowrocket 的 INI 写法不写。三条路径都覆盖：预设、规则方案、仅节点订阅（局域网订阅 `surge-mac` 走 exactClient，同一份生成）。
+- 映射（`ConfigurationGenerator.surgeClientFingerprint`）：分享链接 / YAML 的 uTLS `fp` 为 `chrome` / `chromium` / `edge` / `360` / `qq` → `chromium-155`，`safari` / `ios` / `apple` → `apple-26`；`firefox`、`android`、`random`、`randomized` 等 Surge 没有对应的值不写，交给 Surge 默认 `auto`（目前等于 `apple-26`），不猜。
+- 适用范围（`surgeAppliesClientFingerprint`）按手册：HTTPS、SOCKS5-TLS、Trojan、AnyTLS、带 TLS 的 VMess、带 TLS 或 REALITY 的 VLESS、非 h3 的 Trust Tunnel；Hysteria 2、TUIC、MASQUE、Shadow TLS 不写（QUIC 自己构造 ClientHello）。写在行尾、`server-cert-fingerprint-sha256` 之前。
+- `ech-config` 没做：核对后确认塔台在导入时静默丢掉分享链接的 `ech`、Clash `ech-opts`、sing-box `tls.ech`，要先给 `ProxyNode` 建模，记在 TODO。
+- 测试：新增 `SurgeClientFingerprintTests`（4 项：映射、只有 Surge Mac 写、方案 / 仅节点路径、QUIC / 明文 / 未映射值不写）；所有引用 `surgeMac` 的 29 个测试类共 497 项通过。未验：Surge Mac 6.13 真机导入连通。
+
+## 1.0.34（86）TestFlight：Surge 的 Hysteria 2 / TUIC `alpn`（2026-12-13）
+
+- TestFlight 反馈（84）：Hysteria 2 节点 `alpn=h3,h2,http/1.1` 导出到 Surge 后要手动改才能用。导入端原样保留列表没错；导出给 Surge 写成了 `alpn="h3,h2,http/1.1"`。Hysteria 2 / TUIC 走 QUIC，只能协商 `h3` 系，`h2` / `http/1.1` 没有意义。
+- 修法：`appendSurgeTLS` 对 `.hysteria2` / `.tuic` 先用 `ConfigurationGenerator.quicALPN` 去掉 `h2`、`http/1.1`、`http/1.0`，结果只剩 `h3` 时不写（Surge 手册 policies/tls.html：「When unset, TUIC and Hysteria 2 use h3」），其他值（如 `h3-29`）照写、多值仍加引号。TCP 协议和其他客户端不变。
+- 测试：`TUICHysteriaTests.testSurgeQUICNodesDropTCPOnlyALPN`。完整 TowerTests：XCTest 1611 项（9 跳过）、Swift Testing 106 项通过；已覆盖安装真机。未验：本机 Surge Mac 是 6.4.4，低于支持 `alpn` 的 6.7.0，没做 Surge 实连，等反馈用户确认。
+- 发布：提交 `0fae3f1`，ACL4SSR 仍是 `ecd741b`（`--check-latest` / `--verify-published` 通过）。本机 asc 归档两端，核对 `com.jzb.tower` 1.0.34（86），Mac 为 arm64 / x86_64；云签名导出、上传处理均为 VALID，已加入外部组「测试」并提交 Beta 审核（审核结果待回读）。私有归档与日志在 `~/Builds/Tower-1.0.34-86/`。
+- Mac 直接分发：同一 Mac 归档 Developer ID 导出并公证，`stapler validate`、严格签名、Gatekeeper（Notarized Developer ID）、双架构与 DMG 挂载复核通过。GitHub [v1.0.34-86](https://github.com/pengchujin/tower/releases/tag/v1.0.34-86)（tag 指向 `0fae3f1`）已公开并设为 Latest，回下载 SHA-256 一致：`a59641f0e207af4d129175bcd5b83d9a07736e9e7aa298fd4b971ba6302c2a44`。
+- README 下载入口改为 v1.0.34-86；Homebrew cask 更新为 1.0.34,86（tap `9b48c3f`），`brew audit` 通过，`brew style` 只报保留的 `depends_on` 三元式；本机 `brew upgrade --cask` 后 1.0.34（86）严格签名、Gatekeeper 通过、保留隔离标记，`open` 启动后进程常驻、无 syspolicyd 拦截；从 Finder 打开、主界面可交互尚未人工确认。
+
 ## 1.0.34（85）TestFlight（2026-12-13）
 
 - 只递增构建号，版本仍是 1.0.34（App Store 上架的是 1.0.33）。内容：84 之后的全部「未发布」各节——QuanX 证书校验、第一轮审计修复（`cb7619b`）、Loon 3.5.4 的 gRPC / Snell / Gecko / XHTTP / Encryption / mieru / Tailscale / `sni`、明文 Trojan 拒绝、首页地图提示移除、Egern 2.22（`9b19cd8`）、第二轮审计修复（`89adc54`）。更新日志 `docs/releases/1.0.34.md`。
@@ -151,7 +229,7 @@
 ## 未发布：局域网订阅 Surfboard 按手册过滤节点（2026-11-22）
 
 - 来源：2026-11-22 上游检查，Sub-Store 2.44.23「Surfboard 支持 VLESS」。局域网 `target=surfboard`（或 UA 含 surfboard）原来整份复用 Surge 配置，11-20 Surge 放开 VLESS、HTTPUpgrade、TrustTunnel 后，这些都会原样给 Surfboard。
-- 依据 [Surfboard 手册](https://getsurfboard.com/docs/profile-format/proxy)（Android mobile-2.36.0 起有 VLESS，手册 2026-11-17 更新）：新增 `SurgeDialect`，`LANSubscriptionFormat.surfboard` 带 `.surfboard` 方言和 `ConfigurationGenerator.surfboardKinds`（去掉 SSH、TrustTunnel、MASQUE）。`ConfigurationGenerator.surfboardAccepts` 在 Surge 规则之上再收窄：VMess / Trojan 不写 HTTPUpgrade（手册只在 VLESS 页有 `ws-http-upgrade`），SS 不写 ShadowTLS（`none` 加密手册没写，但真机能连，放行），Snell 只到 v5（手册：v5 按 v4 处理），WireGuard 必须有 `dns-server` 和 `mtu`，且不能带 reserved（`client-id` 没有字段）。VLESS 与 Surge 规则相同。不符合的跳过并计数，Surge 本身的导出不变；`AppModel` 的请求和生成缓存把 Surfboard 与 Surge 分开。
+- 依据 [Surfboard 手册](https://getsurfboard.com/docs/profile-format/proxy)（Android mobile-2.36.0 起有 VLESS，手册 2026-11-17 更新）：新增 `SurgeDialect`，`LANSubscriptionFormat.surfboard` 带 `.surfboard` 方言和 `ConfigurationGenerator.surfboardKinds`（去掉 SSH、TrustTunnel、MASQUE）。`ConfigurationGenerator.surfboardAccepts` 在 Surge 规则之上再收窄：VMess / Trojan 不写 HTTPUpgrade（手册只在 VLESS 页有 `ws-http-upgrade`），SS 不写 ShadowTLS（`none` 加密手册没写，但真机能连，放行），Snell 只到 v5（手册：v5 按 v4 处理；2026-12-19 起按新版手册放开到 v6），WireGuard 必须有 `dns-server` 和 `mtu`，且不能带 reserved（`client-id` 没有字段）。VLESS 与 Surge 规则相同。不符合的跳过并计数，Surge 本身的导出不变；`AppModel` 的请求和生成缓存把 Surfboard 与 Surge 分开。
 - 真机（2026-11-22，Android 17 手机，Surfboard mobile-2.36.0 Build 293，官方 GitHub Release，SHA-256 与附件一致）：用 `surge:///install-config?url=` 经 adb reverse 导入。
   - 过滤后的配置导入成功，11 个代理与生成器一致。未过滤的 Surge 配置**整份导入失败**：`decode proxy failed: TrustTunnel, proxy type trust-tunnel is not supported`；单独加回 SSH 同样整份失败。所以不认识的代理类型会让整份配置不可用，过滤是必要的。
   - 单独加回 VMess / Trojan HTTPUpgrade、Snell v6、SS `none`、WireGuard 缺 `mtu`、WireGuard 带 `client-id`，都能导入（只校验语法）。

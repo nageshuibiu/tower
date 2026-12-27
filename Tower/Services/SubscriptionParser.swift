@@ -978,7 +978,7 @@ struct SubscriptionParser {
             ? "wireguard://" + raw.dropFirst("wg://".count)
             : raw
         guard let components = URLComponents(string: normalized),
-              let rawHost = components.host, !rawHost.isEmpty else { return nil }
+              let rawHost = serverHost(of: components), !rawHost.isEmpty else { return nil }
         let query = Dictionary((components.queryItems ?? []).map {
             ($0.name.lowercased(), $0.value ?? "")
         }) { _, new in new }
@@ -1249,6 +1249,12 @@ struct SubscriptionParser {
 
     private func parseVMess(_ raw: String, sourceID: UUID?) -> ProxyNode? {
         let encoded = String(raw.dropFirst("vmess://".count))
+        // `vmess://uuid@host:port?…`, the Xray link standard
+        // (github.com/XTLS/Xray-core/discussions/716) and the only VMess form
+        // with a defined place for REALITY's public key.
+        if encoded.prefix(while: { $0 != "?" && $0 != "#" }).contains("@") {
+            return parseStandardURL(raw, kind: .vmess, sourceID: sourceID)
+        }
         guard let decoded = decodeBase64String(encoded.split(separator: "?", maxSplits: 1).first.map(String.init) ?? encoded),
               let data = decoded.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1278,6 +1284,13 @@ struct SubscriptionParser {
                   !value.isEmpty else { return nil }
             return value
         }
+        // v2rayN writes its stream security here, so a REALITY node says
+        // `tls: "reality"` — and the format has no field for the public key.
+        // Some producers add `pbk` / `sid`; without the key the node cannot
+        // connect, so reject it (CLAUDE.md #12) instead of importing plaintext.
+        let realityPublicKey = field("pbk")
+        let carriesReality = tlsValue == "reality" || realityPublicKey != nil
+        if carriesReality, realityPublicKey == nil { return nil }
         return ProxyNode(
             sourceID: sourceID,
             kind: .vmess,
@@ -1287,11 +1300,13 @@ struct SubscriptionParser {
             cipher: field("scy") ?? "auto",
             uuid: uuid,
             transport: transport ?? "tcp",
-            tls: tlsValue == "tls" || tlsValue == "true",
+            tls: tlsValue == "tls" || tlsValue == "true" || carriesReality,
             sni: field("sni"),
             hostHeader: field("host"),
             path: field("path"),
             alpn: ALPNList.normalized(field("alpn")),
+            realityPublicKey: realityPublicKey,
+            realityShortID: carriesReality ? field("sid") : nil,
             fingerprint: field("fp"),
             skipCertificateVerification: boolValue(json["allowInsecure"]),
             alterID: intValue(json["aid"]),
@@ -1465,6 +1480,12 @@ struct SubscriptionParser {
         }
         guard !uuid.isEmpty else { return nil }
 
+        // Same rule as the JSON form: REALITY without its key is rejected.
+        let realityPublicKey = query["pbk"]?.removingPercentEncoding.flatMap { $0.isEmpty ? nil : $0 }
+        let carriesReality = realityPublicKey != nil
+            || query["tls"]?.lowercased() == "reality" || query["security"]?.lowercased() == "reality"
+        if carriesReality, realityPublicKey == nil { return nil }
+
         let obfs = query["obfs"]?.removingPercentEncoding
         let transport = normalizedVMessTransport(obfs)
         let name = query["remarks"].map(formDecoded)
@@ -1480,12 +1501,15 @@ struct SubscriptionParser {
             cipher: cipher.isEmpty ? "auto" : cipher,
             uuid: uuid,
             transport: transport,
-            tls: ["1", "true", "tls"].contains(query["tls"]?.lowercased() ?? ""),
+            tls: carriesReality || ["1", "true", "tls"].contains(query["tls"]?.lowercased() ?? ""),
             sni: query["peer"]?.removingPercentEncoding ?? query["sni"]?.removingPercentEncoding,
             hostHeader: transport == "ws"
                 ? webSocketHost(from: query["obfsparam"] ?? query["host"])
                 : (query["obfsparam"]?.removingPercentEncoding ?? query["host"]?.removingPercentEncoding),
             path: query["path"]?.removingPercentEncoding,
+            realityPublicKey: realityPublicKey,
+            realityShortID: carriesReality ? query["sid"]?.removingPercentEncoding : nil,
+            fingerprint: carriesReality ? (query["fp"] ?? query["fingerprint"])?.removingPercentEncoding : nil,
             // The two keys mean opposite things: `allowInsecure=1` skips the
             // check, `tls-verification=1` (Shadowrocket / QuanX) performs it.
             skipCertificateVerification: query["allowinsecure"].map { ["1", "true"].contains($0.lowercased()) }
@@ -1522,7 +1546,7 @@ struct SubscriptionParser {
         headerType: String?,
         kind: ProxyKind
     ) -> String? {
-        guard [.vless, .trojan].contains(kind) else { return transport }
+        guard [.vless, .trojan, .vmess].contains(kind) else { return transport }
         if type?.lowercased() == "http" { return "h2" }
         if transport == nil, headerType?.lowercased() == "http" { return "http" }
         return transport
@@ -1592,6 +1616,9 @@ struct SubscriptionParser {
             ?? (query["xtls"] == "2" ? "xtls-rprx-vision" : nil)
         let name = proxyNameQueryValue(query) ?? fragmentName
 
+        // REALITY without its key would import as ordinary TLS.
+        if tlsValue == "reality", (realityPublicKey ?? "").isEmpty { return nil }
+
         return ProxyNode(
             sourceID: sourceID,
             kind: .vless,
@@ -1648,7 +1675,7 @@ struct SubscriptionParser {
               let decodedAuthority = decodeBase64String(encodedAuthority),
               decodedAuthority.contains("@"),
               let components = URLComponents(string: "\(scheme)://\(decodedAuthority)"),
-              let rawHost = components.host else { return nil }
+              let rawHost = serverHost(of: components) else { return nil }
 
         let remainder = String(body[authorityEnd...])
         let fragment: String?
@@ -1707,7 +1734,7 @@ struct SubscriptionParser {
             authorityPortHopping = split.ports
         }
         guard let components = URLComponents(string: normalized),
-              let rawHost = components.host else { return nil }
+              let rawHost = serverHost(of: components) else { return nil }
         let defaultHTTPPort: Int? = kind == .http
             ? (components.scheme?.lowercased() == "https" ? 443 : 80)
             : nil
@@ -1799,6 +1826,12 @@ struct SubscriptionParser {
         // imported as TLS it looks fine and never connects, so reject it
         // (CLAUDE.md #12).
         if kind == .trojan, query["security"]?.lowercased() == "none" { return nil }
+        // REALITY without the server's public key would import as ordinary TLS
+        // to a borrowed SNI and never connect.
+        if carriesReality, (realityPublicKey ?? "").isEmpty { return nil }
+        // `vmess://ws+tls:uuid-0@host` is a different, older dialect: its user
+        // is the transport, not the id.
+        if kind == .vmess, (credential ?? "").isEmpty || components.password != nil { return nil }
 
         return ProxyNode(
             sourceID: sourceID,
@@ -1806,6 +1839,7 @@ struct SubscriptionParser {
             name: name,
             server: server,
             port: port,
+            cipher: kind == .vmess ? query["encryption"].flatMap { $0.isEmpty ? nil : $0 } ?? "auto" : nil,
             // TUIC v5 writes `tuic://uuid:password@host`, so unlike every
             // other scheme here both halves of the userinfo are meaningful.
             // Hysteria 1 puts its secret in the query instead of the userinfo.
@@ -1854,6 +1888,7 @@ struct SubscriptionParser {
             skipCertificateVerification: ["1", "true"].contains(
                 (query["allowinsecure"] ?? query["insecure"] ?? query["allow_insecure"] ?? "").lowercased()
             ),
+            alterID: kind == .vmess ? Int(query["alterid"] ?? query["aid"] ?? "") : nil,
             protocolName: kind == .hysteria ? query["protocol"] : nil,
             // Hysteria 1's obfs is a single shared string, not Hysteria 2's
             // (method, password) pair, so it lives in `obfs` alone.
@@ -2020,7 +2055,7 @@ struct SubscriptionParser {
     /// some clients (Loon) only speak TCP. The full `mieru://` link is a
     /// binary protobuf and is not read.
     private func parseMieruURI(_ raw: String, sourceID: UUID?) -> ProxyNode? {
-        guard let components = URLComponents(string: raw), let host = components.host, !host.isEmpty else { return nil }
+        guard let components = URLComponents(string: raw), let host = serverHost(of: components), !host.isEmpty else { return nil }
         let items = components.queryItems ?? []
         let values: (String) -> [String] = { key in items.filter { $0.name.lowercased() == key }.compactMap(\.value) }
         let ports = values("port"), protocols = values("protocol").map { $0.uppercased() }
@@ -2997,9 +3032,25 @@ struct SubscriptionParser {
 
     private func parseEndpoint(_ value: String) -> (host: String, port: Int)? {
         guard let components = URLComponents(string: "tcp://\(value)"),
-              let host = components.host,
+              let host = serverHost(of: components),
               let port = components.port else { return nil }
         return (normalizedHost(host), port)
+    }
+
+    /// The server address of a share link, in ASCII. `URLComponents.host`
+    /// decodes Punycode on current systems (`xn--ghq880n3na965a.com` comes
+    /// back as `高速下载.com`), and Surge, among others, cannot parse a proxy
+    /// line whose server is not ASCII, so the whole node was dropped
+    /// (TestFlight feedback on 1.0.34 (84), 2026-12-17). `encodedHost` keeps
+    /// Punycode as written and IDNA-encodes a Unicode host. A percent-encoded
+    /// host is decoded first and then IDNA-encoded the same way.
+    private func serverHost(of components: URLComponents) -> String? {
+        if let encoded = components.encodedHost, !encoded.isEmpty, !encoded.contains("%") { return encoded }
+        guard let host = components.host, !host.isEmpty else { return nil }
+        var reencoded = URLComponents()
+        reencoded.host = host
+        if let encoded = reencoded.encodedHost, !encoded.isEmpty, !encoded.contains("%") { return encoded }
+        return host
     }
 
     /// `URLComponents.host` keeps the brackets around an IPv6 literal. Storing

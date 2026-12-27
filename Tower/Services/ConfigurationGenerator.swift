@@ -93,7 +93,8 @@ struct ConfigurationGenerator {
                 preset: preset,
                 regionGroups: regionGroups,
                 shadowrocket: false,
-                surgeDialect: surgeDialect
+                surgeDialect: surgeDialect,
+                clientFingerprints: Self.writesSurgeClientFingerprint(target: target, surgeDialect: surgeDialect)
             )
         case .shadowrocket:
             // Shadowrocket accepts Clash YAML directly. Keeping nodes in that
@@ -800,10 +801,12 @@ struct ConfigurationGenerator {
         // These clients accept structured node subscriptions. Keep the legacy
         // URI path for ordinary lists; ShadowTLS needs both credential layers.
         // Native SS TLS also has no URI form, so it takes Shadowrocket's YAML.
-        // SSH and TrustTunnel have no URI either.
+        // SSH and TrustTunnel have no URI either. Whether Shadowrocket reads
+        // REALITY from a `vmess://` link is undocumented; its YAML does.
         let structuredNodes = supported.contains {
             $0.shadowTLS != nil || $0.masque?.mode == .keyConnectIP
                 || (target == .shadowrocket && isNativeShadowsocksTLS($0))
+                || (target == .shadowrocket && $0.kind == .vmess && $0.usesReality)
                 || [.ssh, .trustTunnel].contains($0.kind)
         }
         var fileExtension = target.usesClashFormat ? "yaml" : "txt"
@@ -827,7 +830,8 @@ struct ConfigurationGenerator {
                 ? "  []\n"
                 : supported.map { clashNode($0, target: target) }.joined(separator: "\n") + "\n")
         case .surge, .surgeMac:
-            content = supported.map { surgeNode($0, shadowrocket: false) }.joined(separator: "\n")
+            let clientFingerprints = Self.writesSurgeClientFingerprint(target: target, surgeDialect: surgeDialect)
+            content = supported.map { surgeNode($0, shadowrocket: false, clientFingerprints: clientFingerprints) }.joined(separator: "\n")
                 + (supported.isEmpty ? "" : "\n")
         case .loon:
             content = supported.map(loonNode).joined(separator: "\n") + (supported.isEmpty ? "" : "\n")
@@ -1002,6 +1006,9 @@ struct ConfigurationGenerator {
         // would get plain TLS aimed at a borrowed SNI — the exact "looks right,
         // never connects" outcome, so those nodes are skipped and counted.
         if node.usesReality, !target.expressesReality { return false }
+        // V2Box takes share links only, and does not document a VMess one
+        // that carries REALITY.
+        if target == .v2box, node.kind == .vmess, node.usesReality { return false }
         // Stash's compatibility baseline supports Reality only on VLESS TCP.
         // Do not emit ordinary TLS when the source requires Reality.
         if target == .clash, node.usesReality,
@@ -1064,9 +1071,14 @@ struct ConfigurationGenerator {
         // returns nil for anything it cannot split faithfully.
         // Egern 2.22.0 takes the same Xray client string as `encryption`
         // (Egern's Sub-Store producer, PR #690, validates the same shape).
+        // Shadowrocket reads that string from Clash YAML since 2.2.81
+        // (t.me/ShadowrocketNews/1399, TLS combination fixed in 2.2.83, /1477)
+        // and from a link's `encryption=` since 2.2.94 (/1680), which is what
+        // the nodes-only export writes.
         if node.kind == .vless, let encryption = node.vlessEncryption, target == .loon {
             if Self.loonVLESSEncryption(encryption) == nil { return false }
-        } else if node.kind == .vless, let encryption = node.vlessEncryption, target == .egern {
+        } else if node.kind == .vless, let encryption = node.vlessEncryption,
+                  target == .egern || target == .shadowrocket {
             if !Self.surgeAcceptsVLESSEncryption(encryption) { return false }
         } else if node.kind == .vless, node.vlessEncryption != nil,
            ![.clashApple, .clashVerge, .clashMac, .flClash, .mihomoParty, .clashMi].contains(target) { return false }
@@ -1343,7 +1355,10 @@ struct ConfigurationGenerator {
     ///   VLESS HTTPUpgrade connected. VLESS takes everything Surge's does.
     /// - Shadowsocks: no ShadowTLS. Unknown proxy types (SSH, TrustTunnel)
     ///   make Surfboard reject the whole profile on import.
-    /// - Snell: versions 1–4, with 5 read as 4; v6 is not documented.
+    /// - Snell: versions 1–6 (getsurfboard/manual snell.md, v5 / v6 added
+    ///   2026-12-10). No ShadowTLS. The Surge rules already drop v6 with obfs
+    ///   and v4 / v5 with TLS obfs; v6 additionally needs a 12–255 byte PSK.
+    ///   Tower only imports v6 in default `mode`, so no `mode` is written.
     /// - WireGuard: `dns-server` and `mtu` are mandatory, and Surge's
     ///   `client-id` (reserved bytes) has no field.
     static func surfboardAccepts(_ node: ProxyNode) -> Bool {
@@ -1357,7 +1372,9 @@ struct ConfigurationGenerator {
             return cipher.isEmpty || surfboardShadowsocksCiphers.contains(cipher)
         case .snell:
             guard node.shadowTLS == nil, node.plugin != "shadow-tls" else { return false }
-            return (1...5).contains(node.version ?? 1)
+            let version = node.version ?? 1
+            guard (1...6).contains(version) else { return false }
+            return version < 6 || (12...255).contains(node.password?.utf8.count ?? 0)
         case .wireguard:
             let reserved = (node.wireGuardReserved ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "[] \t\r\n\"'"))
             return reserved.isEmpty
@@ -2279,7 +2296,10 @@ struct ConfigurationGenerator {
         output += "test-timeout = 5\n\n[Proxy]\n"
         output += "\n"
         for node in inlineNodes {
-            output += surgeNode(node, shadowrocket: target == .shadowrocket) + "\n"
+            output += surgeNode(
+                node, shadowrocket: target == .shadowrocket,
+                clientFingerprints: Self.writesSurgeClientFingerprint(target: target, surgeDialect: surgeDialect)
+            ) + "\n"
         }
         output += surgeWireGuardSections(inlineNodes)
         output += "\n[Proxy Group]\n"
@@ -3191,7 +3211,8 @@ struct ConfigurationGenerator {
         preset: RulePreset,
         regionGroups: [RegionStrategyGroup],
         shadowrocket: Bool,
-        surgeDialect: SurgeDialect = .surge
+        surgeDialect: SurgeDialect = .surge,
+        clientFingerprints: Bool = false
     ) -> String {
         let target: ClientTarget = shadowrocket ? .shadowrocket : .surge
         let names = inlineNodes.map { NodeRegionResolver.displayName(for: $0) }
@@ -3217,7 +3238,7 @@ struct ConfigurationGenerator {
         """
         output += "\n"
         for node in inlineNodes {
-            output += surgeNode(node, shadowrocket: shadowrocket) + "\n"
+            output += surgeNode(node, shadowrocket: shadowrocket, clientFingerprints: clientFingerprints) + "\n"
         }
         output += surgeWireGuardSections(inlineNodes)
         output += "\n[Proxy Group]\n"
@@ -3298,7 +3319,7 @@ struct ConfigurationGenerator {
         return output
     }
 
-    private func surgeNode(_ source: ProxyNode, shadowrocket: Bool) -> String {
+    private func surgeNode(_ source: ProxyNode, shadowrocket: Bool, clientFingerprints: Bool = false) -> String {
         let node = source.withTransportHostAsSNI
         let name = confName(NodeRegionResolver.displayName(for: node))
         var components: [String] = []
@@ -3461,6 +3482,9 @@ struct ConfigurationGenerator {
         // No mieru policy in Surge; `supports` filters it out first.
         case .mieru, .unknown:
             components = ["direct"]
+        }
+        if !shadowrocket, clientFingerprints, Self.surgeAppliesClientFingerprint(node) {
+            appendValue(Self.surgeClientFingerprint(node.fingerprint), key: "client-fingerprint", to: &components)
         }
         if !shadowrocket {
             appendValue(certificatePin(node), key: "server-cert-fingerprint-sha256", to: &components)
@@ -3628,7 +3652,8 @@ struct ConfigurationGenerator {
     /// Surge 6's `vless` policy (manual.nssurge.com/policies/vless.html).
     /// Only nodes `surgeAcceptsVLESS` passed reach here. REALITY implies TLS,
     /// and Surge ignores skip-cert-verify under it, so neither is written;
-    /// `fp` has no field because Surge sends its own ClientHello. UDP is
+    /// `fp` becomes `client-fingerprint` for Surge iOS 6.1+ / Mac 6.13+ (see
+    /// `surgeClientFingerprint`), written by `surgeNode`. UDP is
     /// always XUDP and needs no switch. XHTTP picks its HTTP version from the
     /// TLS settings and `alpn`, exactly as Xray does, so `alpn` is passed on
     /// unchanged.
@@ -3696,7 +3721,65 @@ struct ConfigurationGenerator {
         if includeTLSFlag, node.tls { values.append("tls=true") }
         appendValue(node.sni, key: "sni", to: &values)
         if node.skipCertificateVerification { values.append("skip-cert-verify=true") }
-        appendQuotedALPN(node, to: &values)
+        guard Self.surgeQUICKinds.contains(node.kind) else {
+            appendQuotedALPN(node, to: &values)
+            return
+        }
+        // Hysteria 2 and TUIC run over QUIC, where only HTTP/3-family names
+        // can be negotiated. Subscriptions commonly carry the TCP browser
+        // list `h3,h2,http/1.1`; written verbatim, Surge got a quoted
+        // multi-value `alpn` and the node stopped working until users edited
+        // it by hand (feedback on 1.0.34 (84)). Drop the TCP-only entries and
+        // leave out a lone `h3`, which is Surge's default for both
+        // (policies/tls.html: "When unset, TUIC and Hysteria 2 use h3").
+        let protocols = Self.quicALPN(node.alpn)
+        guard protocols != ["h3"] else { return }
+        appendQuotedALPN(protocols, to: &values)
+    }
+
+    private static let surgeQUICKinds: Set<ProxyKind> = [.hysteria2, .tuic]
+
+    /// `client-fingerprint` is documented for Surge iOS 6.1.0+ / Mac 6.13.0+
+    /// (manual.nssurge.com/policies/tls.html). Surge Mac 6.13.0 shipped on
+    /// Sparkle on 2026-12-14 and Surge iOS 6.1.0 on the App Store on
+    /// 2026-12-15 (release notes: "client-fingerprint: TLS proxies can present
+    /// the ClientHello of Safari or Chrome"), so both Surge targets write it.
+    /// Surfboard's manual has no such key.
+    static func writesSurgeClientFingerprint(target: ClientTarget, surgeDialect: SurgeDialect) -> Bool {
+        [.surge, .surgeMac].contains(target) && surgeDialect != .surfboard
+    }
+
+    /// The manual applies `client-fingerprint` to TLS-over-TCP proxies only:
+    /// HTTPS, SOCKS5-TLS, Trust Tunnel, Trojan, AnyTLS, and VMess / VLESS with
+    /// TLS or REALITY. QUIC protocols and the Shadow TLS handshake ignore it.
+    static func surgeAppliesClientFingerprint(_ node: ProxyNode) -> Bool {
+        switch node.kind {
+        case .trojan, .anytls: return true
+        case .http, .socks5, .vmess: return node.tls
+        case .vless: return node.tls || node.usesReality
+        case .trustTunnel: return node.trustTunnel?.quic != true
+        default: return false
+        }
+    }
+
+    /// Maps a share link's uTLS `fp` onto Surge's values. Surge reproduces a
+    /// real client's ClientHello rather than forging one, so only the two
+    /// families it ships are mapped: Chromium-based browsers to
+    /// `chromium-155`, Safari / iOS to `apple-26`. Anything else (`firefox`,
+    /// `android`, `random`, `randomized`, …) has no Surge equivalent and is
+    /// left to Surge's default `auto` rather than guessed.
+    static func surgeClientFingerprint(_ fingerprint: String?) -> String? {
+        guard let value = fingerprint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return nil }
+        switch value {
+        case "chrome", "chromium", "edge", "360", "qq": return "chromium-155"
+        case "safari", "ios", "apple": return "apple-26"
+        default: return nil
+        }
+    }
+
+    /// The ALPN entries that can be negotiated over QUIC.
+    static func quicALPN(_ alpn: String?) -> [String] {
+        ALPNList.values(alpn).filter { !["h2", "http/1.1", "http/1.0"].contains($0.lowercased()) }
     }
 
     private func surgeSelect(
@@ -3941,7 +4024,7 @@ struct ConfigurationGenerator {
                 if ALPNList.values(node.alpn) == ["h2"] { values.append("alpn=h2") }
             } else {
                 appendValue(node.exportablePathWithoutEarlyData, key: "path", to: &values)
-                appendValue(node.hostHeader, key: "host", to: &values)
+                appendValue(node.exportableTransportHost, key: "host", to: &values)
                 appendQuotedALPN(node, to: &values)
             }
             if node.skipCertificateVerification { values.append("skip-cert-verify=true") }
@@ -4502,11 +4585,24 @@ struct ConfigurationGenerator {
     /// write ranges with a colon (`20000:30000`); the writers below expect
     /// a dash, and sing-box turned the colon form into
     /// `20000:30000:20000:30000`.
+    ///
+    /// An entry that is not a port or a range within 65535 is dropped: one
+    /// `20000-70000` makes mihomo 1.19.36 (#3567; older cores wrapped the
+    /// number) and sing-box refuse the entire profile. The node keeps its
+    /// valid entries, or just the base port.
     static func portHoppingRanges(_ value: String?) -> [String] {
         (value ?? "")
             .split(whereSeparator: { $0 == "," || $0 == ";" })
-            .map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ":", with: "-") }
-            .filter { !$0.isEmpty }
+            .compactMap { entry in
+                let bounds = entry.replacingOccurrences(of: ":", with: "-")
+                    .split(separator: "-", omittingEmptySubsequences: false)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                guard (1...2).contains(bounds.count), bounds.allSatisfy({ bound in
+                    bound.utf8.allSatisfy { (48...57).contains($0) }
+                        && Int(bound).map { (0...65535).contains($0) } == true
+                }) else { return nil }
+                return bounds.joined(separator: "-")
+            }
     }
 
     func hysteria2Obfs(_ node: ProxyNode) -> (type: String, password: String)? {
@@ -4890,7 +4986,10 @@ struct ConfigurationGenerator {
     /// `alpn="h2,http/1.1"`. `confValue` turned the comma into `%2C`,
     /// which both read as part of a single protocol name.
     private func appendQuotedALPN(_ node: ProxyNode, to values: inout [String]) {
-        let protocols = ALPNList.values(node.alpn)
+        appendQuotedALPN(ALPNList.values(node.alpn), to: &values)
+    }
+
+    private func appendQuotedALPN(_ protocols: [String], to values: inout [String]) {
         guard !protocols.isEmpty else { return }
         values.append("alpn=" + (protocols.count == 1 ? confValue(protocols[0]) : loonQuoted(protocols.joined(separator: ","))))
     }
@@ -5575,7 +5674,7 @@ extension ConfigurationGenerator {
         case "httpupgrade":
             var upgrade: [String: Any] = ["type": "httpupgrade"]
             if let path = node.exportablePath { upgrade["path"] = path }
-            if let host = node.hostHeader, !host.isEmpty { upgrade["host"] = host }
+            if let host = node.exportableTransportHost { upgrade["host"] = host }
             return upgrade
         default:
             return nil

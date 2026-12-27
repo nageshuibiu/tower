@@ -197,6 +197,27 @@ final class ProtocolAuditTests: XCTestCase {
         XCTAssertEqual(outbound["server_ports"] as? [String], ["20000:20100", "443:443"])
     }
 
+    /// mihomo 1.19.36 and sing-box refuse the whole profile over one port
+    /// above 65535, so the bad entry goes and the node stays.
+    func testInvalidPortHoppingEntriesAreDroppedForEveryClient() {
+        XCTAssertEqual(ConfigurationGenerator.portHoppingRanges("443, 20000 - 20100;30000:30100"),
+                       ["443", "20000-20100", "30000-30100"])
+        for bad in ["20000-70000", "70000", "20000-", "-20000", "1-2-3", "abc", "99999999999999999999"] {
+            XCTAssertEqual(ConfigurationGenerator.portHoppingRanges(bad), [], bad)
+            XCTAssertEqual(ConfigurationGenerator.portHoppingRanges("443,\(bad)"), ["443"], bad)
+        }
+        let nodes = [hysteria2(hopping: "20000-70000"),
+                     ProxyNode(kind: .tuic, name: "TUIC", server: "tuic.example.com", port: 443, password: "pw",
+                               uuid: uuid, tls: true, portHopping: "20000-70000", rawURI: "")]
+        for target in ClientTarget.allCases {
+            let output = content(nodes, target)
+            XCTAssertFalse(output.contains("70000"), target.name)
+        }
+        for target in [ClientTarget.clash, .clashMi, .singBox, .surge, .loon, .egern] {
+            XCTAssertTrue(content([nodes[0]], target).contains("hy.example.com"), target.name)
+        }
+    }
+
     // MARK: - Egern transports
 
     /// Egern documents Reality on its `tls` and `grpc` transports (proxies
@@ -436,7 +457,7 @@ final class ProtocolAuditTests: XCTestCase {
         XCTAssertTrue(content([node], .loon).contains("encryption-mode=native,encryption-rtt=0rtt,encryption-public-keys=fixture-key"))
         // Egern 2.22.0 takes the client string as `encryption`.
         XCTAssertTrue(content([node], .egern).contains("      encryption: \"\(key)\""))
-        for target in [ClientTarget.quanx, .singBox, .shadowrocket] {
+        for target in [ClientTarget.quanx, .singBox] {
             XCTAssertFalse(content([node], target).contains("v.example.com"), target.name)
         }
         let link = ProxyNodeShareLinkGenerator().canonicalLink(for: node)
@@ -452,6 +473,35 @@ final class ProtocolAuditTests: XCTestCase {
             encryption: \(key)
         """
         XCTAssertEqual(parser.parse(data: Data(yaml.utf8)).nodes.first?.vlessEncryption, key)
+    }
+
+    func testShadowrocketKeepsVLESSEncryptionInProfileAndNodeList() throws {
+        let key = "mlkem768x25519plus.native.0rtt.fixture-key"
+        let raw = try XCTUnwrap(parser.parseURI(
+            "vless://\(uuid)@v.example.com:443?encryption=\(key)&security=none&type=tcp#Enc"
+        ))
+        let reality = try XCTUnwrap(parser.parseURI(
+            "vless://\(uuid)@r.example.com:443?encryption=\(key)&security=reality&pbk=fixture-pbk&sid=01"
+                + "&sni=www.example.com&fp=chrome&flow=xtls-rprx-vision&type=tcp#EncReality"
+        ))
+        // The full profile is Clash YAML.
+        let profile = content([raw, reality], .shadowrocket)
+        XCTAssertEqual(profile.components(separatedBy: "encryption: \"\(key)\"").count - 1, 2)
+        XCTAssertTrue(profile.contains("flow: \"xtls-rprx-vision\""))
+
+        // The node list is Base64 share links.
+        let list = nodesOnly([raw, reality], .shadowrocket).content
+        let decoded = try XCTUnwrap(Data(base64Encoded: list).map { String(decoding: $0, as: UTF8.self) })
+        let nodes = decoded.split(separator: "\n").compactMap { parser.parseURI(String($0)) }
+        XCTAssertEqual(nodes.map(\.vlessEncryption), [key, key])
+        XCTAssertEqual(nodes.last?.flow, "xtls-rprx-vision")
+        XCTAssertEqual(nodes.last?.realityPublicKey, "fixture-pbk")
+
+        // An unknown method is skipped rather than passed through.
+        let unknown = try XCTUnwrap(parser.parseURI(
+            "vless://\(uuid)@u.example.com:443?encryption=futurekem.native.0rtt.key&security=none&type=tcp#Unknown"
+        ))
+        XCTAssertFalse(content([unknown], .shadowrocket).contains("u.example.com"))
     }
 
     // MARK: - sing-box's single HTTP transport
